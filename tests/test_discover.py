@@ -1,14 +1,16 @@
 """Tests for mcp_dispatch_jobs.discover (discovery, ownership, clashes, caching)."""
 
-from collections.abc import Mapping
-from dataclasses import dataclass
 import importlib.metadata
 import logging
 import re
-from pathlib import Path
 import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any, cast
 from unittest.mock import Mock
+
 import pytest
 
 from mcp_dispatch_jobs import GROUP
@@ -31,7 +33,7 @@ class _FakeEP:
 
 
 def _cap(name: str, **overrides) -> Capability:
-    base = dict(
+    base: dict[str, Any] = dict(
         name=name,
         summary=f"Run {name}",
         handler=f"pkg.mod:{name}",
@@ -61,7 +63,9 @@ def _by_name(broken: Mapping[str, str]) -> dict[str, str]:
     return out
 
 
-def _ep(name: str, *caps: Capability, dist_name: str | None = None, value: str | None = None) -> _FakeEP:
+def _ep(
+    name: str, *caps: Capability, dist_name: str | None = None, value: str | None = None
+) -> _FakeEP:
     dn = name if dist_name is None else dist_name
     dist = SimpleNamespace(name=dn) if dn != "__NONE__" else None
     val = f"{name.replace('-', '_')}.capabilities" if value is None else value
@@ -111,9 +115,24 @@ def test_discover_loads_in_input_order_and_sorts_results() -> None:
         return _load
 
     pts = [
-        _FakeEP("pkg-z", "pkg_z.capabilities", SimpleNamespace(name="pkg-z"), make_loader("pkg-z", "z")),
-        _FakeEP("pkg-a", "pkg_a.capabilities", SimpleNamespace(name="pkg-a"), make_loader("pkg-a", "a")),
-        _FakeEP("pkg-m", "pkg_m.capabilities", SimpleNamespace(name="pkg-m"), make_loader("pkg-m", "m")),
+        _FakeEP(
+            "pkg-z",
+            "pkg_z.capabilities",
+            SimpleNamespace(name="pkg-z"),
+            make_loader("pkg-z", "z"),
+        ),
+        _FakeEP(
+            "pkg-a",
+            "pkg_a.capabilities",
+            SimpleNamespace(name="pkg-a"),
+            make_loader("pkg-a", "a"),
+        ),
+        _FakeEP(
+            "pkg-m",
+            "pkg_m.capabilities",
+            SimpleNamespace(name="pkg-m"),
+            make_loader("pkg-m", "m"),
+        ),
     ]
     res = discover(points=pts)
     # Loading happens inside the one per-entry function, so it runs in enumeration
@@ -123,7 +142,9 @@ def test_discover_loads_in_input_order_and_sorts_results() -> None:
     assert list(res.sources) == ["a", "m", "z"]
 
 
-def test_discover_broken_entries_logged_and_skipped(caplog: pytest.LogCaptureFixture) -> None:
+def test_discover_broken_entries_logged_and_skipped(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     def boom():
         raise ImportError("missing dependency")
 
@@ -132,8 +153,15 @@ def test_discover_broken_entries_logged_and_skipped(caplog: pytest.LogCaptureFix
         _ep("wrong-name", _cap("bad1"), dist_name="other-dist"),
         _ep("no-dist", _cap("bad2"), dist_name="__NONE__"),
         _ep("has-attr", _cap("bad3"), value="has_attr.capabilities:CAPABILITIES"),
-        _FakeEP("load-err", "load_err.capabilities", SimpleNamespace(name="load-err"), boom),
-        _FakeEP("no-attr", "no_attr.capabilities", SimpleNamespace(name="no-attr"), SimpleNamespace()),
+        _FakeEP(
+            "load-err", "load_err.capabilities", SimpleNamespace(name="load-err"), boom
+        ),
+        _FakeEP(
+            "no-attr",
+            "no_attr.capabilities",
+            SimpleNamespace(name="no-attr"),
+            SimpleNamespace(),
+        ),
         _FakeEP(
             "bad-type",
             "bad_type.capabilities",
@@ -173,7 +201,7 @@ def test_discover_getattr_raising_on_capabilities_is_recorded_as_broken(
         calls.append(name)
         raise ImportError(f"cannot lazily load {name}")
 
-    bad_mod.__getattr__ = _getattr  # type: ignore[attr-defined]
+    bad_mod.__getattr__ = _getattr  # type: ignore[method-assign]
 
     pts = [
         _FakeEP(
@@ -189,7 +217,9 @@ def test_discover_getattr_raising_on_capabilities_is_recorded_as_broken(
 
     assert set(res.found) == {"healthy_job"}
     assert res.sources["healthy_job"] == ("healthy-pkg", "healthy-pkg")
-    assert _by_name(res.broken) == {"broken-getattr": "ImportError('cannot lazily load CAPABILITIES')"}
+    assert _by_name(res.broken) == {
+        "broken-getattr": "ImportError('cannot lazily load CAPABILITIES')"
+    }
     assert calls == ["CAPABILITIES"]
     assert len(caplog.records) == 1
     assert caplog.records[0].levelno == logging.ERROR
@@ -217,7 +247,9 @@ def test_discover_capabilities_tuple_subclass_raising_on_iter_is_broken(
 
     assert set(res.found) == {"good_job"}
     assert res.sources["good_job"] == ("zgood", "zgood")
-    assert _by_name(res.broken) == {"bad-tuple": "ImportError('lazy dep missing on iteration')"}
+    assert _by_name(res.broken) == {
+        "bad-tuple": "ImportError('lazy dep missing on iteration')"
+    }
     assert len(caplog.records) == 1
     assert caplog.records[0].levelno == logging.ERROR
 
@@ -257,7 +289,9 @@ def test_discover_unformattable_exception_int_str_limit(
         raise ValueError(10**5000)
 
     pts = [
-        _FakeEP("huge-int", "huge_int.capabilities", SimpleNamespace(name="huge-int"), boom),
+        _FakeEP(
+            "huge-int", "huge_int.capabilities", SimpleNamespace(name="huge-int"), boom
+        ),
         _ep("zgood", _cap("good_job")),
     ]
     prev_limit = sys.get_int_max_str_digits()
@@ -321,15 +355,27 @@ def test_discover_unformattable_exception_bad_repr_and_truncation(
         raise ValueError("x" * 2000)
 
     pts = [
-        _FakeEP("bad-str", "bad_str.capabilities", SimpleNamespace(name="bad-str"), boom_str),
-        _FakeEP("bad-repr", "bad_repr.capabilities", SimpleNamespace(name="bad-repr"), boom_repr),
+        _FakeEP(
+            "bad-str", "bad_str.capabilities", SimpleNamespace(name="bad-str"), boom_str
+        ),
+        _FakeEP(
+            "bad-repr",
+            "bad_repr.capabilities",
+            SimpleNamespace(name="bad-repr"),
+            boom_repr,
+        ),
         _FakeEP(
             "bad-repr-base",
             "bad_repr_base.capabilities",
             SimpleNamespace(name="bad-repr-base"),
             boom_repr_base,
         ),
-        _FakeEP("long-err", "long_err.capabilities", SimpleNamespace(name="long-err"), boom_long),
+        _FakeEP(
+            "long-err",
+            "long_err.capabilities",
+            SimpleNamespace(name="long-err"),
+            boom_long,
+        ),
         _ep("zgood", _cap("good_job")),
     ]
     with caplog.at_level(logging.ERROR, logger="mcp_dispatch_jobs.discover"):
@@ -379,7 +425,7 @@ def _hostile_entry_cases() -> list[tuple[str, object, str, str]]:
             raise ValueError(10**5000)
 
     class EvilClassObj:
-        @property
+        @property  # type: ignore[misc]
         def __class__(self):
             raise RuntimeError("class check failed")
 
@@ -484,7 +530,7 @@ def _hostile_entry_cases() -> list[tuple[str, object, str, str]]:
     def _mod_getattr(name: str):
         raise ImportError(f"missing {name}")
 
-    getattr_mod.__getattr__ = _mod_getattr  # type: ignore[attr-defined]
+    getattr_mod.__getattr__ = _mod_getattr  # type: ignore[method-assign]
 
     def _make_ep(loader) -> _FakeEP:
         return _FakeEP(
@@ -497,13 +543,17 @@ def _hostile_entry_cases() -> list[tuple[str, object, str, str]]:
     return [
         (
             "meta-dist-name-unicode-error",
-            _FakeEP("mmm-hostile", "mmm_hostile.capabilities", RaisingDistName(), _mod()),
+            _FakeEP(
+                "mmm-hostile", "mmm_hostile.capabilities", RaisingDistName(), _mod()
+            ),
             "mmm-hostile",
             "UnicodeDecodeError(",
         ),
         (
             "meta-dist-name-base-exception",
-            _FakeEP("mmm-hostile", "mmm_hostile.capabilities", RaisingBaseDistName(), _mod()),
+            _FakeEP(
+                "mmm-hostile", "mmm_hostile.capabilities", RaisingBaseDistName(), _mod()
+            ),
             "mmm-hostile",
             "CustomBaseError(",
         ),
@@ -512,19 +562,34 @@ def _hostile_entry_cases() -> list[tuple[str, object, str, str]]:
         ("meta-ep-value-error", RaisingValuePropEP(), "mmm-hostile", "RuntimeError("),
         (
             "meta-non-str-dist-name",
-            _FakeEP("mmm-hostile", "mmm_hostile.capabilities", SimpleNamespace(name=123), _mod()),
+            _FakeEP(
+                "mmm-hostile",
+                "mmm_hostile.capabilities",
+                SimpleNamespace(name=123),
+                _mod(),
+            ),
             "mmm-hostile",
             "TypeError(",
         ),
         (
             "meta-non-str-ep-name",
-            _FakeEP(123, "mmm_hostile.capabilities", SimpleNamespace(name="mmm-hostile"), _mod()),  # type: ignore[arg-type]
+            _FakeEP(
+                123,  # type: ignore[arg-type]
+                "mmm_hostile.capabilities",
+                SimpleNamespace(name="mmm-hostile"),
+                _mod(),
+            ),
             "",
             "TypeError(",
         ),
         (
             "meta-evil-class-ep-name",
-            _FakeEP(EvilClassObj(), "mmm_hostile.capabilities", SimpleNamespace(name="mmm-hostile"), _mod()),  # type: ignore[arg-type]
+            _FakeEP(
+                EvilClassObj(),  # type: ignore[arg-type]
+                "mmm_hostile.capabilities",
+                SimpleNamespace(name="mmm-hostile"),
+                _mod(),
+            ),
             "",
             "TypeError(",
         ),
@@ -547,7 +612,9 @@ def _hostile_entry_cases() -> list[tuple[str, object, str, str]]:
         ),
         (
             "load-custom-base-exception",
-            _make_ep(lambda: (_ for _ in ()).throw(CustomBaseError("non-Exception base"))),
+            _make_ep(
+                lambda: (_ for _ in ()).throw(CustomBaseError("non-Exception base"))
+            ),
             "mmm-hostile",
             "CustomBaseError(",
         ),
@@ -620,13 +687,19 @@ def _hostile_entry_cases() -> list[tuple[str, object, str, str]]:
         ),
         (
             "validation-bad-params-mapping",
-            _make_ep(SimpleNamespace(CAPABILITIES=(_cap("bad_p", params=BadParamsMapping()),))),
+            _make_ep(
+                SimpleNamespace(
+                    CAPABILITIES=(_cap("bad_p", params=BadParamsMapping()),)
+                )
+            ),
             "mmm-hostile",
             "RuntimeError(",
         ),
         (
             "validation-bad-needs-tuple",
-            _make_ep(SimpleNamespace(CAPABILITIES=(_cap("bad_n", needs=BadNeedsTuple()),))),
+            _make_ep(
+                SimpleNamespace(CAPABILITIES=(_cap("bad_n", needs=BadNeedsTuple()),))
+            ),
             "mmm-hostile",
             "ImportError(",
         ),
@@ -686,7 +759,9 @@ def test_discover_entry_isolation_principle(
     assert caplog.records[0].levelno == logging.ERROR
 
 
-@pytest.mark.parametrize("exc_factory", [lambda: KeyboardInterrupt(), lambda: SystemExit(2)])
+@pytest.mark.parametrize(
+    "exc_factory", [lambda: KeyboardInterrupt(), lambda: SystemExit(2)]
+)
 def test_discover_propagates_base_exceptions(exc_factory) -> None:
     expected_type = type(exc_factory())
 
@@ -711,7 +786,12 @@ def test_discover_propagates_base_exceptions(exc_factory) -> None:
     with pytest.raises(expected_type):
         discover(
             points=[
-                _FakeEP("abort-ep", "abort_ep.capabilities", SimpleNamespace(name="abort-ep"), boom_load),
+                _FakeEP(
+                    "abort-ep",
+                    "abort_ep.capabilities",
+                    SimpleNamespace(name="abort-ep"),
+                    boom_load,
+                ),
                 _ep("zgood", _cap("good_job")),
             ]
         )
@@ -745,7 +825,12 @@ def test_discover_propagates_base_exceptions(exc_factory) -> None:
     with pytest.raises(expected_type):
         discover(
             points=[
-                _FakeEP("abort-ep", "abort_ep.capabilities", SimpleNamespace(name="abort-ep"), boom_repr),
+                _FakeEP(
+                    "abort-ep",
+                    "abort_ep.capabilities",
+                    SimpleNamespace(name="abort-ep"),
+                    boom_repr,
+                ),
                 _ep("zgood", _cap("good_job")),
             ]
         )
@@ -768,10 +853,12 @@ def test_discover_accepts_boolean_property_schema() -> None:
     assert res.sources == {"passthrough": ("schema-pkg", "schema-pkg")}
 
 
-def test_discover_rejects_spoofed_boolean_schema_without_poisoning_healthy_entry() -> None:
+def test_discover_rejects_spoofed_boolean_schema_without_poisoning_healthy_entry() -> (
+    None
+):
     class FakeBool(int):
-        @property
-        def __class__(self):  # type: ignore[override]
+        @property  # type: ignore[misc]
+        def __class__(self):
             return bool
 
     healthy = _cap("shared")
@@ -981,14 +1068,18 @@ def test_discover_invalid_utf8_metadata_isolated_from_healthy_dist(
     finally:
         clear()
         for mod in list(sys.modules):
-            if mod in ("good_family", "bad_family") or mod.startswith(("good_family.", "bad_family.")):
+            if mod in ("good_family", "bad_family") or mod.startswith(
+                ("good_family.", "bad_family.")
+            ):
                 sys.modules.pop(mod, None)
 
 
 # --- Rewrite: codex round 4 findings (a) to (d) -------------------------------
 
 
-def _write_family(root: Path, dist: str, entry_line: str, *, module: str | None = None) -> None:
+def _write_family(
+    root: Path, dist: str, entry_line: str, *, module: str | None = None
+) -> None:
     if module is not None:
         pkg = root / module
         pkg.mkdir()
@@ -1004,7 +1095,9 @@ def _write_family(root: Path, dist: str, entry_line: str, *, module: str | None 
     (info / "METADATA").write_text(
         f"Metadata-Version: 2.1\nName: {dist}\nVersion: 0.1.0\n", encoding="utf-8"
     )
-    (info / "entry_points.txt").write_text(f"[{GROUP}]\n{entry_line}\n", encoding="utf-8")
+    (info / "entry_points.txt").write_text(
+        f"[{GROUP}]\n{entry_line}\n", encoding="utf-8"
+    )
 
 
 def test_rewrite_a_malformed_entry_points_line_guards_enumeration(
@@ -1012,11 +1105,16 @@ def test_rewrite_a_malformed_entry_points_line_guards_enumeration(
 ) -> None:
     """(a) A line without '=' makes stdlib enumeration raise; discover() still returns."""
     clear()
-    _write_family(tmp_path, "okay-family", "okay-family = okay_family.capabilities", module="okay_family")
+    _write_family(
+        tmp_path,
+        "okay-family",
+        "okay-family = okay_family.capabilities",
+        module="okay_family",
+    )
     _write_family(tmp_path, "malformed-family", "missing-equals-line")
     monkeypatch.syspath_prepend(str(tmp_path))
     try:
-        with pytest.raises(BaseException):  # the stdlib itself raises on this metadata
+        with pytest.raises(BaseException):  # noqa: B017  # the stdlib itself raises on this metadata
             list(importlib.metadata.entry_points(group=GROUP))
         with caplog.at_level(logging.ERROR, logger="mcp_dispatch_jobs.discover"):
             res = discover()
@@ -1063,9 +1161,12 @@ def test_rewrite_a_enumeration_guard_constant_fallback_and_propagation(
                 raise ImportError("points iter failed")
 
         res_pts = discover(points=RaisingIterable())
-        assert dict(res_pts.broken) == {"<enumeration>": "ImportError('points iter failed')"}
+        assert dict(res_pts.broken) == {
+            "<enumeration>": "ImportError('points iter failed')"
+        }
 
         for exc in (KeyboardInterrupt(), SystemExit(3)):
+
             def abort(*, group: str, _exc=exc):
                 raise _exc
 
@@ -1096,7 +1197,9 @@ class _RaisingValueEP:
         return _mod(_cap(self._cap_name))
 
 
-def test_rewrite_b_raising_value_getter_is_failure_not_none(caplog: pytest.LogCaptureFixture) -> None:
+def test_rewrite_b_raising_value_getter_is_failure_not_none(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """(b) The raising getter fails the entry before load(); the healthy `shared` survives."""
     bad = _RaisingValueEP("aaa-bad", "shared")
     healthy = _cap("shared")
@@ -1120,10 +1223,11 @@ def test_rewrite_b_broken_entry_cannot_take_healthy_entrys_name() -> None:
     assert dict(res.broken) == {"#0 pkg-a": "AttributeError('value getter failed')"}
 
 
-def _assert_plain_values(out: object) -> None:
+def _assert_plain_values(out: Any) -> None:
     import dataclasses
 
     assert dataclasses.is_dataclass(out) and not callable(out)
+    out = cast(Any, out)
     for f in dataclasses.fields(out):
         assert not callable(getattr(out, f.name)), f.name
     assert out.name is None or type(out.name) is str
@@ -1135,7 +1239,11 @@ def _assert_plain_values(out: object) -> None:
         assert out.reason is None
         assert type(out.caps) is tuple
         for pair in out.caps:
-            assert type(pair) is tuple and type(pair[0]) is str and type(pair[1]) is Capability
+            assert (
+                type(pair) is tuple
+                and type(pair[0]) is str
+                and type(pair[1]) is Capability
+            )
 
 
 def test_rewrite_c_per_entry_function_returns_values() -> None:
@@ -1145,21 +1253,35 @@ def test_rewrite_c_per_entry_function_returns_values() -> None:
     cap = _cap("alpha")
     ok = dmod._inspect(_ep("pkg-a", cap), GROUP, {})
     _assert_plain_values(ok)
-    assert (ok.name, ok.sort_key, ok.dist, ok.caps, ok.reason) == ("pkg-a", "pkg-a", "pkg-a", (("alpha", cap),), None)
+    assert (ok.name, ok.sort_key, ok.dist, ok.caps, ok.reason) == (
+        "pkg-a",
+        "pkg-a",
+        "pkg-a",
+        (("alpha", cap),),
+        None,
+    )
 
     def boom():
         raise ImportError("no mod")
 
-    bad = dmod._inspect(_FakeEP("pkg-b", "pkg_b.capabilities", SimpleNamespace(name="pkg-b"), boom), GROUP, {})
+    bad = dmod._inspect(
+        _FakeEP("pkg-b", "pkg_b.capabilities", SimpleNamespace(name="pkg-b"), boom),
+        GROUP,
+        {},
+    )
     _assert_plain_values(bad)
     assert (bad.name, bad.caps, bad.reason) == ("pkg-b", None, "ImportError('no mod')")
 
     wrong_group = dmod._inspect(_ep("pkg-c", cap), "other.group", {})
     _assert_plain_values(wrong_group)
-    assert wrong_group.caps is None and wrong_group.reason.startswith("ValueError(")
+    assert wrong_group.caps is None and (wrong_group.reason or "").startswith(
+        "ValueError("
+    )
 
 
-def test_rewrite_c_caller_touches_nothing_on_the_entry_afterwards(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rewrite_c_caller_touches_nothing_on_the_entry_afterwards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """(c) Once the per-entry function returns, the caller never reads or calls the entry."""
     from mcp_dispatch_jobs import discover as dmod
 
@@ -1192,7 +1314,11 @@ def test_rewrite_c_caller_touches_nothing_on_the_entry_afterwards(monkeypatch: p
         return out
 
     monkeypatch.setattr(dmod, "_inspect", sealing_inspect)
-    pts = [SealableEP("pkg-z", _cap("z")), SealableEP("pkg-a", _cap("shared")), SealableEP("pkg-b", _cap("shared"))]
+    pts = [
+        SealableEP("pkg-z", _cap("z")),
+        SealableEP("pkg-a", _cap("shared")),
+        SealableEP("pkg-b", _cap("shared")),
+    ]
     res = discover(points=pts)
     assert violations == []
     assert len(returned) == 3
@@ -1235,13 +1361,20 @@ def test_rewrite_d_literal_disambiguated_name_cannot_overwrite_a_record(
 def test_rewrite_rule_reasons_are_truncated() -> None:
     """Round 4 follow-up: ownership and clash reasons are bounded too."""
     long_name = "n" * 300
-    owned = discover(points=[_ep("other-pkg", _cap(long_name))], reserved={long_name: "owner-pkg"})
+    owned = discover(
+        points=[_ep("other-pkg", _cap(long_name))], reserved={long_name: "owner-pkg"}
+    )
     (reason,) = owned.broken.values()
     assert reason.startswith("name nnn") and len(reason) <= 256
 
-    clash = discover(points=[_ep("pkg-a", _cap(long_name)), _ep("pkg-b", _cap(long_name))])
+    clash = discover(
+        points=[_ep("pkg-a", _cap(long_name)), _ep("pkg-b", _cap(long_name))]
+    )
     assert len(clash.broken) == 2
-    assert all(r.startswith("clashing declarations") and len(r) <= 256 for r in clash.broken.values())
+    assert all(
+        r.startswith("clashing declarations") and len(r) <= 256
+        for r in clash.broken.values()
+    )
 
 
 class _MemDist(importlib.metadata.Distribution):
@@ -1291,11 +1424,15 @@ def test_fix1_empty_distribution_and_entry_names_cannot_remove_healthy_capabilit
     assert len(caplog.records) == 1
 
     # An empty distribution name alone (entry name non-empty) is broken by itself too.
-    only_dist_empty = _FakeEP("pkg-x", "fix1_empty_caps", SimpleNamespace(name=""), empty_mod)
+    only_dist_empty = _FakeEP(
+        "pkg-x", "fix1_empty_caps", SimpleNamespace(name=""), empty_mod
+    )
     res2 = discover(points=[only_dist_empty, *healthy.entry_points])
     assert set(res2.found) == {"shared"}
     assert res2.sources["shared"] == ("pkg-ok", "pkg-ok")
-    assert dict(res2.broken) == {"#0 pkg-x": "ValueError(\"entry point's distribution has an empty name\")"}
+    assert dict(res2.broken) == {
+        "#0 pkg-x": 'ValueError("entry point\'s distribution has an empty name")'
+    }
 
 
 def test_fix1_successful_empty_repr_is_kept_not_replaced_by_fallback() -> None:
@@ -1307,7 +1444,12 @@ def test_fix1_successful_empty_repr_is_kept_not_replaced_by_fallback() -> None:
         raise EmptyReprError("hidden")
 
     pts = [
-        _FakeEP("empty-repr", "empty_repr.capabilities", SimpleNamespace(name="empty-repr"), boom),
+        _FakeEP(
+            "empty-repr",
+            "empty_repr.capabilities",
+            SimpleNamespace(name="empty-repr"),
+            boom,
+        ),
         _ep("zgood", _cap("good_job")),
     ]
     res = discover(points=pts)

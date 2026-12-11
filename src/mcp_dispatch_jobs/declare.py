@@ -4,8 +4,10 @@ Standard library only. This is the only module a family's manifest imports.
 """
 
 from collections.abc import Mapping as _Mapping
-from dataclasses import dataclass as _dataclass, field as _field
-from typing import Any as _Any, Literal as _Literal
+from dataclasses import dataclass as _dataclass
+from dataclasses import field as _field
+from typing import Any as _Any
+from typing import Literal as _Literal
 
 
 @_dataclass(frozen=True)
@@ -15,7 +17,9 @@ class Need:
     optional: bool = _field(default=False, kw_only=True)
 
     def keys(self) -> tuple[str, ...]:
-        raise NotImplementedError("Need is an abstract base; use one of the seven concrete Need types")
+        raise NotImplementedError(
+            "Need is an abstract base; use one of the seven concrete Need types"
+        )
 
 
 @_dataclass(frozen=True)
@@ -71,7 +75,9 @@ class Kinds(Need):
     def keys(self) -> tuple[str, ...]:
         if not self.read and not self.write:
             return ("kinds:none",)
-        return tuple(f"kind:{k}:r" for k in self.read) + tuple(f"kind:{k}:w" for k in self.write)
+        return tuple(f"kind:{k}:r" for k in self.read) + tuple(
+            f"kind:{k}:w" for k in self.write
+        )
 
 
 @_dataclass(frozen=True)
@@ -125,7 +131,7 @@ class Capability:
     api: int = 1
 
 
-__all__ = [
+__all__ = [  # noqa: RUF022
     "Need",
     "Cpu",
     "Mem",

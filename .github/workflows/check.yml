@@ -26,7 +26,10 @@ jobs:
           version: "0.13.10"
           python-version: ${{ matrix.python-version }}
       - run: uv sync
-      - run: uv run --with pytest pytest -v -rs
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+      - run: uv run pytest -v -rs
       - run: uv build
       - name: Check the package is in the wheel
         run: |

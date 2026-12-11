@@ -1,27 +1,26 @@
 """Validation helpers for capabilities and family manifest modules."""
 
-from collections.abc import Mapping as _Mapping
 import importlib as _importlib
 import json as _json
 import keyword as _keyword
 import re as _re
 import subprocess as _subprocess
 import sys as _sys
+from collections.abc import Mapping as _Mapping
 
-from mcp_dispatch_jobs import API as _API, API_MIN as _API_MIN
-from mcp_dispatch_jobs.declare import (
-    Capability as _Capability,
-    Cpu as _Cpu,
-    Endpoint as _Endpoint,
-    Every as _Every,
-    Gpu as _Gpu,
-    Health as _Health,
-    Kinds as _Kinds,
-    Mem as _Mem,
-    Resident as _Resident,
-    Secret as _Secret,
-    Tool as _Tool,
-)
+from mcp_dispatch_jobs import API as _API
+from mcp_dispatch_jobs import API_MIN as _API_MIN
+from mcp_dispatch_jobs.declare import Capability as _Capability
+from mcp_dispatch_jobs.declare import Cpu as _Cpu
+from mcp_dispatch_jobs.declare import Endpoint as _Endpoint
+from mcp_dispatch_jobs.declare import Every as _Every
+from mcp_dispatch_jobs.declare import Gpu as _Gpu
+from mcp_dispatch_jobs.declare import Health as _Health
+from mcp_dispatch_jobs.declare import Kinds as _Kinds
+from mcp_dispatch_jobs.declare import Mem as _Mem
+from mcp_dispatch_jobs.declare import Resident as _Resident
+from mcp_dispatch_jobs.declare import Secret as _Secret
+from mcp_dispatch_jobs.declare import Tool as _Tool
 
 _NAME_RE = _re.compile(r"[a-z][a-z0-9_]*", _re.ASCII)
 _IDENT_RE = _re.compile(r"[A-Za-z_][A-Za-z0-9_]*", _re.ASCII)
@@ -65,7 +64,9 @@ def _valid_handler(handler: str) -> bool:
     attr_segments = attr_part.split(".")
     if len(mod_segments) < 2 or len(attr_segments) < 1:
         return False
-    return all(_is_ident(s) for s in mod_segments) and all(_is_ident(s) for s in attr_segments)
+    return all(_is_ident(s) for s in mod_segments) and all(
+        _is_ident(s) for s in attr_segments
+    )
 
 
 def _valid_module_path(module: str) -> bool:
@@ -80,23 +81,33 @@ def check_capability(cap: _Capability) -> None:
     if not isinstance(cap, _Capability):
         raise AssertionError(f"rule 1: expected Capability, got {type(cap).__name__}")
     if not isinstance(cap.name, str) or not _NAME_RE.fullmatch(cap.name):
-        raise AssertionError(f"rule 1: invalid capability name {cap.name!r}; must match [a-z][a-z0-9_]*")
+        raise AssertionError(
+            f"rule 1: invalid capability name {cap.name!r}; must match [a-z][a-z0-9_]*"
+        )
     if (
         not isinstance(cap.summary, str)
         or not cap.summary.strip()
         or cap.summary.splitlines() != [cap.summary]
     ):
-        raise AssertionError(f"rule 1: summary must be one non-empty line, got {cap.summary!r}")
+        raise AssertionError(
+            f"rule 1: summary must be one non-empty line, got {cap.summary!r}"
+        )
     if not isinstance(cap.handler, str) or not _valid_handler(cap.handler):
-        raise AssertionError(f"rule 1: handler must have syntax 'package.module:attr', got {cap.handler!r}")
+        raise AssertionError(
+            f"rule 1: handler must have syntax 'package.module:attr', got {cap.handler!r}"
+        )
 
     # Rule 2: params JSON schema object shape
     if not isinstance(cap.params, _Mapping):
-        raise AssertionError(f"rule 2: params must be a mapping, got {type(cap.params).__name__}")
+        raise AssertionError(
+            f"rule 2: params must be a mapping, got {type(cap.params).__name__}"
+        )
     if any(not isinstance(k, str) for k in cap.params):
         raise AssertionError("rule 2: params keys must all be strings")
     if cap.params.get("type") != "object":
-        raise AssertionError(f"rule 2: params['type'] must be 'object', got {cap.params.get('type')!r}")
+        raise AssertionError(
+            f"rule 2: params['type'] must be 'object', got {cap.params.get('type')!r}"
+        )
 
     props: _Mapping[str, object] = {}
     if "properties" in cap.params:
@@ -107,7 +118,9 @@ def check_capability(cap: _Capability) -> None:
             )
         for prop_name, prop_schema in raw_props.items():
             if not isinstance(prop_name, str):
-                raise AssertionError(f"rule 2: params['properties'] key must be str, got {prop_name!r}")
+                raise AssertionError(
+                    f"rule 2: params['properties'] key must be str, got {prop_name!r}"
+                )
             if type(prop_schema) is not bool and not isinstance(prop_schema, _Mapping):
                 raise AssertionError(
                     f"rule 2: params['properties'][{prop_name!r}] must be a mapping or bool, "
@@ -124,9 +137,13 @@ def check_capability(cap: _Capability) -> None:
         seen_req: set[str] = set()
         for item in req:
             if not isinstance(item, str):
-                raise AssertionError(f"rule 2: params['required'] entries must be str, got {item!r}")
+                raise AssertionError(
+                    f"rule 2: params['required'] entries must be str, got {item!r}"
+                )
             if item in seen_req:
-                raise AssertionError(f"rule 2: duplicate entry {item!r} in params['required']")
+                raise AssertionError(
+                    f"rule 2: duplicate entry {item!r} in params['required']"
+                )
             seen_req.add(item)
             if item not in props:
                 raise AssertionError(
@@ -135,7 +152,9 @@ def check_capability(cap: _Capability) -> None:
 
     # Rule 3: needs types, uniqueness, positive numbers, Kinds constraints
     if not isinstance(cap.needs, tuple):
-        raise AssertionError(f"rule 3: needs must be a tuple, got {type(cap.needs).__name__}")
+        raise AssertionError(
+            f"rule 3: needs must be a tuple, got {type(cap.needs).__name__}"
+        )
 
     seen_keys: set[str] = set()
     kinds_count = 0
@@ -145,55 +164,77 @@ def check_capability(cap: _Capability) -> None:
                 f"rule 3: need {need!r} must be an instance of one of the seven built-in Need types"
             )
         if type(need.optional) is not bool:
-            raise AssertionError(f"rule 3: need.optional must be bool, got {need.optional!r}")
+            raise AssertionError(
+                f"rule 3: need.optional must be bool, got {need.optional!r}"
+            )
 
         if type(need) is _Cpu:
             if not _is_int(need.milli) or need.milli <= 0:
-                raise AssertionError(f"rule 3: Cpu.milli must be a positive int, got {need.milli!r}")
+                raise AssertionError(
+                    f"rule 3: Cpu.milli must be a positive int, got {need.milli!r}"
+                )
         elif type(need) is _Mem:
             if not _is_int(need.mb) or need.mb <= 0:
-                raise AssertionError(f"rule 3: Mem.mb must be a positive int, got {need.mb!r}")
+                raise AssertionError(
+                    f"rule 3: Mem.mb must be a positive int, got {need.mb!r}"
+                )
         elif type(need) is _Gpu:
             if not _is_int(need.count) or need.count <= 0:
-                raise AssertionError(f"rule 3: Gpu.count must be a positive int, got {need.count!r}")
+                raise AssertionError(
+                    f"rule 3: Gpu.count must be a positive int, got {need.count!r}"
+                )
             if not _is_int(need.vram_mb) or need.vram_mb < 0:
                 raise AssertionError(
                     f"rule 3: Gpu.vram_mb must be a non-negative int, got {need.vram_mb!r}"
                 )
         elif type(need) is _Tool:
             if not isinstance(need.name, str) or not need.name.strip():
-                raise AssertionError(f"rule 3: Tool.name must be a non-empty str, got {need.name!r}")
-            if need.version is not None and (not isinstance(need.version, str) or not need.version.strip()):
+                raise AssertionError(
+                    f"rule 3: Tool.name must be a non-empty str, got {need.name!r}"
+                )
+            if need.version is not None and (
+                not isinstance(need.version, str) or not need.version.strip()
+            ):
                 raise AssertionError(
                     f"rule 3: Tool.version must be None or a non-empty str, got {need.version!r}"
                 )
             if type(need.login) is not bool:
-                raise AssertionError(f"rule 3: Tool.login must be bool, got {need.login!r}")
+                raise AssertionError(
+                    f"rule 3: Tool.login must be bool, got {need.login!r}"
+                )
         elif type(need) is _Secret:
             if not isinstance(need.name, str) or not need.name.strip():
-                raise AssertionError(f"rule 3: Secret.name must be a non-empty str, got {need.name!r}")
+                raise AssertionError(
+                    f"rule 3: Secret.name must be a non-empty str, got {need.name!r}"
+                )
         elif type(need) is _Endpoint:
             if not isinstance(need.name, str) or not need.name.strip():
                 raise AssertionError(
                     f"rule 3: Endpoint.name must be a non-empty str, got {need.name!r}"
                 )
             if type(need.local) is not bool:
-                raise AssertionError(f"rule 3: Endpoint.local must be bool, got {need.local!r}")
+                raise AssertionError(
+                    f"rule 3: Endpoint.local must be bool, got {need.local!r}"
+                )
         elif type(need) is _Kinds:
             kinds_count += 1
             if kinds_count > 1:
-                raise AssertionError("rule 3: at most one Kinds need is allowed per capability")
+                raise AssertionError(
+                    "rule 3: at most one Kinds need is allowed per capability"
+                )
             if need.optional:
                 raise AssertionError("rule 3: Kinds need must not be optional")
             if not isinstance(need.read, tuple) or not isinstance(need.write, tuple):
-                raise AssertionError("rule 3: Kinds.read and Kinds.write must be tuples of str")
+                raise AssertionError(
+                    "rule 3: Kinds.read and Kinds.write must be tuples of str"
+                )
             for k in (*need.read, *need.write):
                 if not isinstance(k, str) or not _NAME_RE.fullmatch(k):
                     raise AssertionError(
                         f"rule 3: invalid Kinds name {k!r}; must match [a-z][a-z0-9_]*"
                     )
 
-        for key in need.keys():
+        for key in need.keys():  # noqa: SIM118  (Need.keys is a method)
             if key in seen_keys:
                 raise AssertionError(f"rule 3: duplicate need key {key!r}")
             seen_keys.add(key)
@@ -209,21 +250,30 @@ def check_capability(cap: _Capability) -> None:
         raise AssertionError("rule 5: every and resident cannot both be set")
     if cap.every is not None:
         if not isinstance(cap.every, _Every):
-            raise AssertionError(f"rule 5: every must be Every or None, got {type(cap.every).__name__}")
+            raise AssertionError(
+                f"rule 5: every must be Every or None, got {type(cap.every).__name__}"
+            )
         if not _is_int(cap.every.seconds) or cap.every.seconds < 1:
-            raise AssertionError(f"rule 5: Every.seconds must be >= 1, got {cap.every.seconds!r}")
+            raise AssertionError(
+                f"rule 5: Every.seconds must be >= 1, got {cap.every.seconds!r}"
+            )
         if cap.every.per not in ("fleet", "worker"):
             raise AssertionError(
                 f"rule 5: Every.per must be 'fleet' or 'worker', got {cap.every.per!r}"
             )
         if type(cap.every.catch_up) is not bool:
-            raise AssertionError(f"rule 5: Every.catch_up must be bool, got {cap.every.catch_up!r}")
+            raise AssertionError(
+                f"rule 5: Every.catch_up must be bool, got {cap.every.catch_up!r}"
+            )
     if cap.resident is not None:
         if not isinstance(cap.resident, _Resident):
             raise AssertionError(
                 f"rule 5: resident must be Resident or None, got {type(cap.resident).__name__}"
             )
-        if not isinstance(cap.resident.provides, str) or not cap.resident.provides.strip():
+        if (
+            not isinstance(cap.resident.provides, str)
+            or not cap.resident.provides.strip()
+        ):
             raise AssertionError(
                 f"rule 5: Resident.provides must be a non-empty str, got {cap.resident.provides!r}"
             )
@@ -275,7 +325,9 @@ def check_manifest(module: str) -> None:
         check=False,
     )
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        detail = (
+            proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        )
         raise AssertionError(f"manifest {module!r} failed to import: {detail}")
 
     payload = _json.loads(proc.stdout)
@@ -307,7 +359,9 @@ def check_manifest(module: str) -> None:
     for cap in caps:
         check_capability(cap)
         if cap.name in seen_names:
-            raise AssertionError(f"manifest {module!r} has duplicate capability name {cap.name!r}")
+            raise AssertionError(
+                f"manifest {module!r} has duplicate capability name {cap.name!r}"
+            )
         seen_names.add(cap.name)
 
 

@@ -1,10 +1,12 @@
 """Tests for mcp_dispatch_jobs.testing (check_capability and check_manifest)."""
 
-from dataclasses import dataclass
 import json
-from pathlib import Path
 import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
+
 import pytest
 
 from mcp_dispatch_jobs.declare import (
@@ -25,7 +27,7 @@ from mcp_dispatch_jobs.testing import check_capability, check_manifest
 
 
 def _valid_cap(**overrides) -> Capability:
-    base = dict(
+    base: dict[str, Any] = dict(
         name="run_job",
         summary="Run a job",
         handler="nonexistent_pkg.handlers:run_job",
@@ -46,7 +48,10 @@ def test_check_capability_valid_cases() -> None:
         _valid_cap(
             params={
                 "type": "object",
-                "properties": {"id": {"type": "string"}, "dry_run": {"type": "boolean"}},
+                "properties": {
+                    "id": {"type": "string"},
+                    "dry_run": {"type": "boolean"},
+                },
                 "required": ["id"],
                 "additionalProperties": False,
             },
@@ -96,8 +101,8 @@ def test_check_capability_accepts_boolean_property_schemas() -> None:
 
 def test_check_capability_rejects_spoofed_boolean_property_schemas() -> None:
     class FakeBool(int):
-        @property
-        def __class__(self):  # type: ignore[override]
+        @property  # type: ignore[misc]
+        def __class__(self):
             return bool
 
     fake_true = FakeBool(1)
@@ -208,7 +213,7 @@ def test_rule_3_rejects_non_builtin_needs_and_subclasses() -> None:
         ("cpu",),
     ]:
         with pytest.raises(AssertionError, match="rule 3"):
-            check_capability(_valid_cap(needs=bad_needs))  # type: ignore[arg-type]
+            check_capability(_valid_cap(needs=bad_needs))
 
 
 @pytest.mark.parametrize(
@@ -216,7 +221,7 @@ def test_rule_3_rejects_non_builtin_needs_and_subclasses() -> None:
     [
         (Cpu(0),),
         (Cpu(-100),),
-        (Cpu(True),),  # type: ignore[arg-type]
+        (Cpu(True),),
         (Mem(0),),
         (Mem(-1),),
         (Gpu(0),),
@@ -257,14 +262,31 @@ def test_rule_4_api_range(bad_api) -> None:
         ),
         dict(every=Every(0)),
         dict(every=Every(-1)),
-        dict(every=Every(True)),  # type: ignore[arg-type]
+        dict(every=Every(True)),
         dict(every=Every(10, per="node")),  # type: ignore[arg-type]
         dict(resident=Resident(provides="", health=Health(), managed=False)),
         dict(resident=Resident(provides="   ", health=Health(), managed=False)),
-        dict(resident=Resident(provides="x", health=Health(), managed=False, instances=(2, 1))),
-        dict(resident=Resident(provides="x", health=Health(), managed=False, instances=(-1, 1))),
-        dict(resident=Resident(provides="x", health=Health(), managed=False, per="host")),  # type: ignore[arg-type]
-        dict(resident=Resident(provides="x", health=Health(), managed=False, on_lease_loss="kill")),  # type: ignore[arg-type]
+        dict(
+            resident=Resident(
+                provides="x", health=Health(), managed=False, instances=(2, 1)
+            )
+        ),
+        dict(
+            resident=Resident(
+                provides="x", health=Health(), managed=False, instances=(-1, 1)
+            )
+        ),
+        dict(
+            resident=Resident(provides="x", health=Health(), managed=False, per="host")  # type: ignore[arg-type]
+        ),
+        dict(
+            resident=Resident(
+                provides="x",
+                health=Health(),
+                managed=False,
+                on_lease_loss="kill",  # type: ignore[arg-type]
+            )
+        ),
     ],
 )
 def test_rule_5_every_and_resident(overrides) -> None:
@@ -296,7 +318,9 @@ def _write_pkg(tmp_path: Path, pkg_name: str, files: dict[str, str]) -> None:
         target.write_text(content, encoding="utf-8")
 
 
-def test_check_manifest_valid_family_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_check_manifest_valid_family_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _write_pkg(
         tmp_path,
         "good_family",
@@ -327,33 +351,33 @@ def test_check_manifest_valid_family_package(tmp_path: Path, monkeypatch: pytest
                 sys.modules.pop(mod, None)
 
 
-def test_check_manifest_rejects_discover_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_check_manifest_rejects_discover_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _write_pkg(
         tmp_path,
         "bad_import_discover",
         {
             "__init__.py": "",
             "capabilities.py": (
-                "import mcp_dispatch_jobs.discover\n"
-                "CAPABILITIES = ()\n"
+                "import mcp_dispatch_jobs.discover\nCAPABILITIES = ()\n"
             ),
         },
     )
     monkeypatch.syspath_prepend(str(tmp_path))
-    with pytest.raises(AssertionError, match="mcp_dispatch_jobs.discover"):
+    with pytest.raises(AssertionError, match=r"mcp_dispatch_jobs\.discover"):
         check_manifest("bad_import_discover.capabilities")
 
 
-def test_check_manifest_rejects_third_party_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_check_manifest_rejects_third_party_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _write_pkg(
         tmp_path,
         "bad_import_third_party",
         {
             "__init__.py": "",
-            "capabilities.py": (
-                "import pytest\n"
-                "CAPABILITIES = ()\n"
-            ),
+            "capabilities.py": ("import pytest\nCAPABILITIES = ()\n"),
         },
     )
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -371,8 +395,7 @@ def test_check_manifest_rejects_sibling_and_init_imports(
             "__init__.py": "",
             "helper.py": "X = 1\n",
             "capabilities.py": (
-                "from bad_sibling_pkg import helper\n"
-                "CAPABILITIES = ()\n"
+                "from bad_sibling_pkg import helper\nCAPABILITIES = ()\n"
             ),
         },
     )
@@ -386,17 +409,23 @@ def test_check_manifest_rejects_sibling_and_init_imports(
         },
     )
     monkeypatch.syspath_prepend(str(tmp_path))
-    with pytest.raises(AssertionError, match="bad_sibling_pkg.helper"):
+    with pytest.raises(AssertionError, match=r"bad_sibling_pkg\.helper"):
         check_manifest("bad_sibling_pkg.capabilities")
-    with pytest.raises(AssertionError, match="bad_init_pkg.runtime"):
+    with pytest.raises(AssertionError, match=r"bad_init_pkg\.runtime"):
         check_manifest("bad_init_pkg.capabilities")
 
 
 def test_check_manifest_rejects_bad_capabilities_attr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _write_pkg(tmp_path, "missing_attr_pkg", {"__init__.py": "", "capabilities.py": "X = 1\n"})
-    _write_pkg(tmp_path, "list_attr_pkg", {"__init__.py": "", "capabilities.py": "CAPABILITIES = []\n"})
+    _write_pkg(
+        tmp_path, "missing_attr_pkg", {"__init__.py": "", "capabilities.py": "X = 1\n"}
+    )
+    _write_pkg(
+        tmp_path,
+        "list_attr_pkg",
+        {"__init__.py": "", "capabilities.py": "CAPABILITIES = []\n"},
+    )
     _write_pkg(
         tmp_path,
         "dup_names_pkg",

@@ -1,8 +1,9 @@
 """Public surface contract test (C6-DESIGN.md §1, slice 1)."""
 
 import inspect
-from pathlib import Path
 import tomllib
+from collections.abc import Set as AbstractSet
+from pathlib import Path
 
 import mcp_dispatch_jobs
 import mcp_dispatch_jobs.declare as declare
@@ -45,11 +46,11 @@ EXPECTED_TESTING = (
 EXPECTED_MODULES = frozenset({"__init__.py", "declare.py", "discover.py", "testing.py"})
 
 
-def _public_names(mod, *, exclude_submodules: set[str] = frozenset()) -> set[str]:
+def _public_names(
+    mod, *, exclude_submodules: AbstractSet[str] = frozenset()
+) -> set[str]:
     names = {
-        k
-        for k in vars(mod)
-        if not k.startswith("_") and k not in exclude_submodules
+        k for k in vars(mod) if not k.startswith("_") and k not in exclude_submodules
     }
     if "__version__" in vars(mod):
         names.add("__version__")

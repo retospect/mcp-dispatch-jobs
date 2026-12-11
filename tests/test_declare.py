@@ -1,6 +1,7 @@
 """Tests for mcp_dispatch_jobs.declare dataclasses and derived keys."""
 
 from dataclasses import FrozenInstanceError
+
 import pytest
 
 from mcp_dispatch_jobs.declare import (
@@ -63,9 +64,9 @@ def test_all_dataclasses_construct_as_written() -> None:
 
 def test_optional_is_keyword_only() -> None:
     with pytest.raises(TypeError):
-        Cpu(500, True)  # type: ignore[misc]
+        Cpu(500, True)  # type: ignore[call-arg]
     with pytest.raises(TypeError):
-        Secret("tok", True)  # type: ignore[misc]
+        Secret("tok", True)  # type: ignore[call-arg]
     assert Cpu(500, optional=True).optional is True
     assert Kinds(optional=True).optional is True
 

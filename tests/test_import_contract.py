@@ -2,10 +2,10 @@
 
 import ast
 import json
-from pathlib import Path
 import subprocess
 import sys
 import tomllib
+from pathlib import Path
 
 import mcp_dispatch_jobs.declare as declare
 
@@ -21,7 +21,9 @@ def test_declare_ast_imports_stdlib_only() -> None:
                 top = alias.name.split(".", 1)[0]
                 assert top in stdlib, f"non-stdlib import in declare.py: {alias.name}"
         elif isinstance(node, ast.ImportFrom):
-            assert node.level == 0, f"relative import forbidden in declare.py: level={node.level}"
+            assert node.level == 0, (
+                f"relative import forbidden in declare.py: level={node.level}"
+            )
             assert node.module is not None
             top = node.module.split(".", 1)[0]
             assert top in stdlib, f"non-stdlib from-import in declare.py: {node.module}"
@@ -46,9 +48,7 @@ def test_import_declare_subprocess_loads_only_stdlib() -> None:
     )
     data = json.loads(proc.stdout)
     stdlib = set(data["stdlib"])
-    non_stdlib = [
-        name for name in data["added"] if name.split(".", 1)[0] not in stdlib
-    ]
+    non_stdlib = [name for name in data["added"] if name.split(".", 1)[0] not in stdlib]
     assert non_stdlib == ["mcp_dispatch_jobs", "mcp_dispatch_jobs.declare"]
 
 
@@ -71,9 +71,7 @@ def test_import_root_subprocess_loads_nothing_extra() -> None:
     )
     data = json.loads(proc.stdout)
     stdlib = set(data["stdlib"])
-    non_stdlib = [
-        name for name in data["added"] if name.split(".", 1)[0] not in stdlib
-    ]
+    non_stdlib = [name for name in data["added"] if name.split(".", 1)[0] not in stdlib]
     assert non_stdlib == ["mcp_dispatch_jobs"]
 
 
