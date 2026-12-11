@@ -1,6 +1,6 @@
 """Entry-point discovery for mcp-dispatch-jobs capability manifests."""
 
-from collections.abc import Callable as _Callable, Mapping as _Mapping
+from collections.abc import Mapping as _Mapping
 from dataclasses import dataclass as _dataclass
 import importlib.metadata as _metadata
 import logging as _logging
@@ -14,10 +14,10 @@ from mcp_dispatch_jobs.testing import check_capability as _check_capability
 
 _logger = _logging.getLogger(__name__)
 _NORM_RE = _re.compile(r"[-_.]+")
-_EMPTY_RESERVED: _Mapping[str, str] = _MappingProxyType({})
+_EMPTY: _Mapping[str, str] = _MappingProxyType({})
 _MAX_REASON_LEN = 256
 _FALLBACK_REASON = "<unformattable error>"
-
+_ENUMERATION = "<enumeration>"
 _LOCK = _threading.Lock()
 _CACHE: dict[tuple[str, tuple[tuple[str, str], ...]], "Discovery"] = {}
 
@@ -30,294 +30,172 @@ class Discovery:
 
 
 @_dataclass(frozen=True)
-class _LoadedEntry:
-    ep_name: str
-    ep_value: str
-    dist_name: str
-    caps: tuple[tuple[str, _Capability], ...]
+class _Outcome:
+    """Plain values describing one entry point: ``reason`` is None or ``caps`` is None."""
+
+    name: str | None  # None when the name itself could not be read
+    sort_key: str
+    dist: str
+    caps: tuple[tuple[str, _Capability], ...] | None
+    reason: str | None
 
 
-@_dataclass(frozen=True)
-class _BrokenEntry:
-    ep_name: str
-    ep_value: str
-    reason: str
+class _Refused(Exception):
+    """A rule violation whose message (built here, a plain str) is the reason itself."""
 
 
-def _normalize_dist(name: str) -> str:
+def _norm(name: str) -> str:
     return _NORM_RE.sub("-", name).lower()
 
 
-def _to_plain_str(value: object, field: str) -> str:
-    if type(value) is str:
-        return value
-    if issubclass(type(value), str):
-        return str.__str__(value)
-    raise TypeError(f"entry point {field} must be str, got {type(value).__name__}")
+def _truncate(text: str) -> str:
+    return text if len(text) <= _MAX_REASON_LEN else text[: _MAX_REASON_LEN - 3] + "..."
 
 
-def _truncate(text: str, limit: int = _MAX_REASON_LEN) -> str:
-    if len(text) <= limit:
-        return text
-    return text[: limit - 3] + "..."
-
-
-def _format_exception(exc: BaseException) -> str:
-    """Format a caught error with truncated repr() inside its own guard."""
+def _reason(exc: BaseException) -> str:
+    """Truncated repr() of a caught error, built inside its own guard."""
     try:
+        if type(exc) is _Refused:
+            return _truncate(str.__str__(exc.args[0]))
         raw = repr(exc)
-        text = raw if type(raw) is str else str.__str__(raw)
+        return _truncate(raw if type(raw) is str else str.__str__(raw))
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException:
         return _FALLBACK_REASON
-    return _truncate(text)
 
 
-def _sandbox_entry(
-    ep: object,
-    reserved: _Mapping[str, str],
-) -> tuple[tuple[str, str, str], _Callable[[], _LoadedEntry | _BrokenEntry]]:
-    """Treat one entry point as hostile input.
+def _text(obj: object, attr: str) -> str:
+    """Read ``obj.attr`` as a plain str; a raising or non-str attribute is a failure."""
+    raw = getattr(obj, attr)
+    if not issubclass(type(raw), str):
+        raise TypeError(f"{attr} must be str, got {type(raw).__name__}")
+    return str.__str__(raw)
 
-    Reads entry-point metadata once inside a guard catching ``BaseException``
-    subclasses other than ``KeyboardInterrupt`` and ``SystemExit``, produces a
-    safe plain-``str`` sort key, and returns a zero-argument resolver yielding
-    either ``_LoadedEntry`` or ``_BrokenEntry``. Callers never touch ``ep``
-    outside this function.
-    """
-    ep_name = ""
-    ep_value = ""
-    dist_name: str | None = None
-    early_error: str | None = None
 
+def _inspect(ep: object, group: str, reserved: _Mapping[str, str]) -> _Outcome:
+    """Everything that touches one entry point; returns plain values, never a callable."""
+    name: str | None = None
+    dist = ""
     try:
-        raw_name = getattr(ep, "name", None)
-        if raw_name is not None:
-            ep_name = _to_plain_str(raw_name, "name")
+        name = _text(ep, "name")
+        value = _text(ep, "value")
+        ep_group = _text(ep, "group")
+        raw_dist = getattr(ep, "dist")
+        if raw_dist is None:
+            raise ValueError("entry point has no distribution")
+        dist = _text(raw_dist, "name")
+        if ep_group != group:
+            raise ValueError(f"entry point group {ep_group!r} is not {group!r}")
+        if _norm(name) != _norm(dist):
+            raise ValueError(f"entry-point name {name!r} does not match distribution {dist!r}")
+        if ":" in value:
+            raise ValueError(f"entry point {name!r} must name a module, got {value!r}")
+        raw_caps = ep.load().CAPABILITIES  # type: ignore[attr-defined]
+        if not issubclass(type(raw_caps), tuple):
+            raise TypeError(f"CAPABILITIES must be a tuple, got {type(raw_caps).__name__}")
+        caps: list[tuple[str, _Capability]] = []
+        for cap in tuple(raw_caps):
+            _check_capability(cap)
+            cap_name = _text(cap, "name")
+            if any(cap_name == seen for seen, _ in caps):
+                raise ValueError(f"duplicate declaration of {cap_name!r} in {name!r}")
+            owner = reserved.get(cap_name)
+            if owner is not None and _norm(dist) != _norm(owner):
+                raise _Refused(f"name {cap_name} owned by {owner}")
+            caps.append((cap_name, cap))
+        return _Outcome(name, name, dist, tuple(caps), None)
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException as exc:
-        early_error = _format_exception(exc)
+        return _Outcome(name, name or "", dist, None, _reason(exc))
 
+
+def _run(group: str, points: object, reserved: _Mapping[str, str]) -> tuple[Discovery, bool]:
     try:
-        raw_value = getattr(ep, "value", None)
-        if raw_value is not None:
-            ep_value = _to_plain_str(raw_value, "value")
+        raw = list(_metadata.entry_points(group=group) if points is None else points)  # type: ignore[call-overload]
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException as exc:
-        if early_error is None:
-            early_error = _format_exception(exc)
+        reason = _reason(exc)
+        _logger.error("Cannot enumerate capability entry points: %s", reason)
+        return Discovery(_MappingProxyType({}), _MappingProxyType({_ENUMERATION: reason}), _EMPTY), False
 
-    if early_error is None:
-        try:
-            dist = getattr(ep, "dist", None)
-            if dist is not None:
-                raw_dist_name = getattr(dist, "name", None)
-                if raw_dist_name is not None:
-                    dist_name = _to_plain_str(raw_dist_name, "dist.name")
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except BaseException as exc:
-            early_error = _format_exception(exc)
+    staged = sorted(
+        ((_inspect(ep, group, reserved), pos) for pos, ep in enumerate(raw)),
+        key=lambda item: (item[0].sort_key, item[1]),
+    )
+    broken: dict[str, str] = {}
 
-    sort_key = (ep_name, dist_name or "", ep_value)
+    def fail(pos: int, name: str | None, reason: str) -> None:
+        key = f"#{pos}" if name is None else f"#{pos} {name}"  # position is unique per entry
+        _logger.error("Skipping broken capability entry %r: %s", key, reason)
+        broken[key] = reason
 
-    if early_error is not None:
-        broken = _BrokenEntry(ep_name, ep_value, early_error)
-        return sort_key, (lambda b=broken: b)
-
-    if not dist_name:
-        broken = _BrokenEntry(
-            ep_name,
-            ep_value,
-            _format_exception(ValueError("entry point has no distribution")),
-        )
-        return sort_key, (lambda b=broken: b)
-
-    if _normalize_dist(ep_name) != _normalize_dist(dist_name):
-        broken = _BrokenEntry(
-            ep_name,
-            ep_value,
-            _format_exception(
-                ValueError(
-                    f"entry-point name {ep_name!r} does not match distribution {dist_name!r}"
-                )
-            ),
-        )
-        return sort_key, (lambda b=broken: b)
-
-    if ":" in ep_value:
-        broken = _BrokenEntry(
-            ep_name,
-            ep_value,
-            _format_exception(
-                ValueError(f"entry point {ep_name!r} must name a module, got {ep_value!r}")
-            ),
-        )
-        return sort_key, (lambda b=broken: b)
-
-    def _resolve() -> _LoadedEntry | _BrokenEntry:
-        try:
-            mod = ep.load()  # type: ignore[attr-defined]
-            raw_caps = mod.CAPABILITIES
-            if not issubclass(type(raw_caps), tuple):
-                raise TypeError(
-                    f"CAPABILITIES must be a tuple, got {type(raw_caps).__name__}"
-                )
-            caps = tuple(raw_caps)
-
-            validated: list[tuple[str, _Capability]] = []
-            seen_in_tuple: set[str] = set()
-            for cap in caps:
-                _check_capability(cap)
-                cap_name = _to_plain_str(cap.name, "capability name")
-                if cap_name in seen_in_tuple:
-                    raise ValueError(
-                        f"duplicate declaration of {cap_name!r} in {ep_name!r}"
-                    )
-                seen_in_tuple.add(cap_name)
-                validated.append((cap_name, cap))
-
-            norm_dist = _normalize_dist(dist_name)
-            for cap_name, _ in validated:
-                if cap_name in reserved:
-                    owner = reserved[cap_name]
-                    if norm_dist != _normalize_dist(owner):
-                        return _BrokenEntry(
-                            ep_name,
-                            ep_value,
-                            f"name {cap_name} owned by {owner}",
-                        )
-            return _LoadedEntry(ep_name, ep_value, dist_name, tuple(validated))
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except BaseException as exc:
-            return _BrokenEntry(ep_name, ep_value, _format_exception(exc))
-
-    return sort_key, _resolve
-
-
-def _format_broken(entries: list[tuple[str, str, str]]) -> _Mapping[str, str]:
-    name_counts: dict[str, int] = {}
-    for ep_name, _, _ in entries:
-        name_counts[ep_name] = name_counts.get(ep_name, 0) + 1
-
-    result: dict[str, str] = {}
-    for ep_name, ep_value, reason in entries:
-        if name_counts[ep_name] == 1:
-            key = ep_name
+    loaded = []
+    for out, pos in staged:
+        if out.caps is None:
+            fail(pos, out.name, out.reason or _FALLBACK_REASON)
         else:
-            base = f"{ep_name} ({ep_value})" if ep_value else ep_name
-            key = base
-            suffix = 2
-            while key in result:
-                key = f"{base} #{suffix}"
-                suffix += 1
-        result[key] = reason
-    return _MappingProxyType(result)
+            loaded.append((out, pos))
 
-
-def _run_discover(
-    group: str,
-    points: object,
-    reserved: _Mapping[str, str],
-) -> Discovery:
-    if points is None:
-        raw_points = list(_metadata.entry_points(group=group))
-    else:
-        raw_points = list(points)
-
-    staged = [_sandbox_entry(ep, reserved) for ep in raw_points]
-    staged.sort(key=lambda item: item[0])
-
-    broken_entries: list[tuple[str, str, str]] = []
-    loaded_entries: list[_LoadedEntry] = []
-
-    for _, resolve in staged:
-        outcome = resolve()
-        if isinstance(outcome, _BrokenEntry):
-            _logger.error("Skipping broken capability entry %r: %s", outcome.ep_name, outcome.reason)
-            broken_entries.append((outcome.ep_name, outcome.ep_value, outcome.reason))
-        else:
-            loaded_entries.append(outcome)
-
-    # Pass 2: detect clashes across all surviving entries
-    by_name: dict[str, list[int]] = {}
-    for idx, entry in enumerate(loaded_entries):
-        for cap_name, _ in entry.caps:
-            by_name.setdefault(cap_name, []).append(idx)
-
-    clash_reasons: dict[int, str] = {}
-    for cap_name, idxs in by_name.items():
+    declared_by: dict[str, list[int]] = {}
+    for i, (out, _) in enumerate(loaded):
+        for cap_name, _ in out.caps:
+            declared_by.setdefault(cap_name, []).append(i)
+    clash: dict[int, str] = {}
+    for cap_name, idxs in declared_by.items():
         if len(idxs) > 1:
             if cap_name in reserved:
-                owner = reserved[cap_name]
-                reason = f"ambiguous duplicate declaration of {cap_name!r} from owner {owner}"
+                why = f"ambiguous duplicate declaration of {cap_name!r} from owner {reserved[cap_name]}"
             else:
-                dists = ", ".join(loaded_entries[i].dist_name for i in idxs)
-                reason = f"clashing declarations for {cap_name!r} ({dists})"
+                why = f"clashing declarations for {cap_name!r} ({', '.join(loaded[i][0].dist for i in idxs)})"
             for i in idxs:
-                if i not in clash_reasons:
-                    clash_reasons[i] = reason
+                clash.setdefault(i, _truncate(why))
 
     found: dict[str, _Capability] = {}
     sources: dict[str, tuple[str, str]] = {}
-
-    for idx, entry in enumerate(loaded_entries):
-        if idx in clash_reasons:
-            reason = clash_reasons[idx]
-            _logger.error("Skipping clashing capability entry %r: %s", entry.ep_name, reason)
-            broken_entries.append((entry.ep_name, entry.ep_value, reason))
+    for i, (out, pos) in enumerate(loaded):
+        if i in clash:
+            fail(pos, out.name, clash[i])
             continue
-        for cap_name, cap in entry.caps:
+        for cap_name, cap in out.caps:
             found[cap_name] = cap
-            sources[cap_name] = (entry.ep_name, entry.dist_name)
-
-    return Discovery(
-        found=_MappingProxyType(found),
-        broken=_format_broken(broken_entries),
-        sources=_MappingProxyType(sources),
-    )
+            sources[cap_name] = (out.name, out.dist)
+    return Discovery(_MappingProxyType(found), _MappingProxyType(broken), _MappingProxyType(sources)), True
 
 
 def discover(
     group: str = _GROUP,
     *,
     points=None,
-    reserved: _Mapping[str, str] = _EMPTY_RESERVED,
+    reserved: _Mapping[str, str] = _EMPTY,
 ) -> Discovery:
     """Discover and validate capability manifests registered under ``group``.
 
-    Each entry point is treated as hostile input: reading its name, value, and
-    distribution metadata for sorting, loading its manifest, copying and
-    validating ``CAPABILITIES``, and formatting failure reasons all run inside
-    a per-entry guard that catches ``BaseException`` subclasses (including
-    ``Exception``) other than ``KeyboardInterrupt`` and ``SystemExit``. No
-    single broken entry point can abort discovery or drop another entry.
-    Failed entries are logged at ``ERROR`` and recorded in ``Discovery.broken``
-    using truncated ``repr()`` with a constant fallback string.
-    ``KeyboardInterrupt`` and ``SystemExit`` are not caught and propagate to
-    the caller.
+    Every entry point is hostile input. Enumerating them is guarded: if it
+    fails, the result has no capabilities and one broken entry, ``"<enumeration>"``.
+    Each entry is then handled by one function that reads its name, value,
+    group and distribution (a raising attribute is a failure), loads it, and
+    copies and validates ``CAPABILITIES``, returning plain values. Guards catch
+    ``BaseException`` (so ``Exception`` and its subclasses too) except
+    ``KeyboardInterrupt`` and ``SystemExit``, which propagate. Broken entries
+    are logged at ``ERROR`` and recorded in ``Discovery.broken`` under a key the
+    caller builds, ``"#<position> <name>"`` (``"#<position>"`` if the name was
+    unreadable), with a truncated ``repr()`` reason and a constant fallback.
     """
     if points is not None:
-        return _run_discover(group, points, reserved)
-
+        return _run(group, points, reserved)[0]
     cache_key = (group, tuple(sorted(reserved.items())))
     with _LOCK:
         cached = _CACHE.get(cache_key)
-        if cached is not None:
-            return cached
-
-    result = _run_discover(group, None, reserved)
-
-    with _LOCK:
-        cached = _CACHE.get(cache_key)
-        if cached is not None:
-            return cached
-        _CACHE[cache_key] = result
+    if cached is not None:
+        return cached
+    result, cacheable = _run(group, None, reserved)
+    if not cacheable:
         return result
+    with _LOCK:
+        return _CACHE.setdefault(cache_key, result)
 
 
 def clear() -> None:
@@ -326,8 +204,4 @@ def clear() -> None:
         _CACHE.clear()
 
 
-__all__ = [
-    "Discovery",
-    "discover",
-    "clear",
-]
+__all__ = ["Discovery", "discover", "clear"]

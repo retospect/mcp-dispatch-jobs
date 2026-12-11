@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import importlib.metadata
 import logging
+import re
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -21,6 +22,7 @@ class _FakeEP:
     value: str
     dist: object | None
     loader: object
+    group: str = GROUP
 
     def load(self):
         if callable(self.loader):
@@ -42,6 +44,21 @@ def _cap(name: str, **overrides) -> Capability:
 
 def _mod(*caps: Capability) -> SimpleNamespace:
     return SimpleNamespace(CAPABILITIES=caps)
+
+
+_KEY_RE = re.compile(r"#(\d+)(?: (.*))?", re.DOTALL)
+
+
+def _by_name(broken: Mapping[str, str]) -> dict[str, str]:
+    """Strip the caller-built ``#<position>`` prefix; refuse if two records share a name."""
+    out: dict[str, str] = {}
+    for key, reason in broken.items():
+        m = _KEY_RE.fullmatch(key)
+        assert m is not None, key
+        name = m.group(2) or ""
+        assert name not in out, (key, list(broken))
+        out[name] = reason
+    return out
 
 
 def _ep(name: str, *caps: Capability, dist_name: str | None = None, value: str | None = None) -> _FakeEP:
@@ -66,7 +83,7 @@ def test_discover_empty_and_happy_path() -> None:
             _ep("precis-bio", c_fold, dist_name="Precis_Bio"),
         ]
     )
-    assert res.broken == {}
+    assert _by_name(res.broken) == {}
     assert set(res.found) == {"fold", "struct_relax"}
     assert res.found["fold"] == c_fold
     assert res.sources["fold"] == ("precis-bio", "Precis_Bio")
@@ -99,8 +116,11 @@ def test_discover_load_order_is_sorted_by_name() -> None:
         _FakeEP("pkg-m", "pkg_m.capabilities", SimpleNamespace(name="pkg-m"), make_loader("pkg-m", "m")),
     ]
     res = discover(points=pts)
-    assert order == ["pkg-a", "pkg-m", "pkg-z"]
+    # Loading happens inside the one per-entry function, so it runs in enumeration
+    # order; the caller then sorts the returned plain-str keys, so results are by name.
+    assert order == ["pkg-z", "pkg-a", "pkg-m"]
     assert list(res.found) == ["a", "m", "z"]
+    assert list(res.sources) == ["a", "m", "z"]
 
 
 def test_discover_broken_entries_logged_and_skipped(caplog: pytest.LogCaptureFixture) -> None:
@@ -126,7 +146,7 @@ def test_discover_broken_entries_logged_and_skipped(caplog: pytest.LogCaptureFix
         res = discover(points=pts)
 
     assert set(res.found) == {"good_job"}
-    assert set(res.broken) == {
+    assert set(_by_name(res.broken)) == {
         "wrong-name",
         "no-dist",
         "has-attr",
@@ -135,10 +155,10 @@ def test_discover_broken_entries_logged_and_skipped(caplog: pytest.LogCaptureFix
         "bad-type",
         "bad-api",
     }
-    assert res.broken["load-err"] == "ImportError('missing dependency')"
-    assert res.broken["bad-api"].startswith("AssertionError('rule 4:")
-    assert res.broken["no-attr"].startswith("AttributeError(")
-    assert res.broken["bad-type"].startswith("TypeError(")
+    assert _by_name(res.broken)["load-err"] == "ImportError('missing dependency')"
+    assert _by_name(res.broken)["bad-api"].startswith("AssertionError('rule 4:")
+    assert _by_name(res.broken)["no-attr"].startswith("AttributeError(")
+    assert _by_name(res.broken)["bad-type"].startswith("TypeError(")
     assert len(caplog.records) == 7
     assert all(r.levelno == logging.ERROR for r in caplog.records)
 
@@ -169,7 +189,7 @@ def test_discover_getattr_raising_on_capabilities_is_recorded_as_broken(
 
     assert set(res.found) == {"healthy_job"}
     assert res.sources["healthy_job"] == ("healthy-pkg", "healthy-pkg")
-    assert res.broken == {"broken-getattr": "ImportError('cannot lazily load CAPABILITIES')"}
+    assert _by_name(res.broken) == {"broken-getattr": "ImportError('cannot lazily load CAPABILITIES')"}
     assert calls == ["CAPABILITIES"]
     assert len(caplog.records) == 1
     assert caplog.records[0].levelno == logging.ERROR
@@ -197,7 +217,7 @@ def test_discover_capabilities_tuple_subclass_raising_on_iter_is_broken(
 
     assert set(res.found) == {"good_job"}
     assert res.sources["good_job"] == ("zgood", "zgood")
-    assert res.broken == {"bad-tuple": "ImportError('lazy dep missing on iteration')"}
+    assert _by_name(res.broken) == {"bad-tuple": "ImportError('lazy dep missing on iteration')"}
     assert len(caplog.records) == 1
     assert caplog.records[0].levelno == logging.ERROR
 
@@ -224,7 +244,7 @@ def test_discover_capabilities_tuple_subclass_copied_once() -> None:
         )
     ]
     res = discover(points=pts, reserved={"once_job": "once-pkg"})
-    assert res.broken == {}
+    assert _by_name(res.broken) == {}
     assert res.found == {"once_job": cap}
     assert res.sources == {"once_job": ("once-pkg", "once-pkg")}
     assert raw.iter_count == 1
@@ -250,7 +270,7 @@ def test_discover_unformattable_exception_int_str_limit(
 
     assert set(res.found) == {"good_job"}
     assert res.sources["good_job"] == ("zgood", "zgood")
-    assert res.broken == {"huge-int": "<unformattable error>"}
+    assert _by_name(res.broken) == {"huge-int": "<unformattable error>"}
     assert len(caplog.records) == 1
     assert caplog.records[0].levelno == logging.ERROR
 
@@ -264,7 +284,7 @@ def test_discover_unformattable_exception_int_str_limit(
         sys.set_int_max_str_digits(prev_limit)
 
     assert set(res_unbounded.found) == {"good_job"}
-    reason = res_unbounded.broken["huge-int"]
+    reason = _by_name(res_unbounded.broken)["huge-int"]
     assert reason.startswith("ValueError(")
     assert reason.endswith("...")
     assert len(reason) <= 256
@@ -317,12 +337,12 @@ def test_discover_unformattable_exception_bad_repr_and_truncation(
 
     assert set(res.found) == {"good_job"}
     assert res.sources["good_job"] == ("zgood", "zgood")
-    assert res.broken["bad-str"] == "BadStrError('hidden')"
-    assert res.broken["bad-repr"] == "<unformattable error>"
-    assert res.broken["bad-repr-base"] == "<unformattable error>"
-    assert res.broken["long-err"].startswith("ValueError('xxx")
-    assert res.broken["long-err"].endswith("...")
-    assert len(res.broken["long-err"]) <= 256
+    assert _by_name(res.broken)["bad-str"] == "BadStrError('hidden')"
+    assert _by_name(res.broken)["bad-repr"] == "<unformattable error>"
+    assert _by_name(res.broken)["bad-repr-base"] == "<unformattable error>"
+    assert _by_name(res.broken)["long-err"].startswith("ValueError('xxx")
+    assert _by_name(res.broken)["long-err"].endswith("...")
+    assert len(_by_name(res.broken)["long-err"]) <= 256
     assert len(caplog.records) == 4
     assert all(r.levelno == logging.ERROR for r in caplog.records)
 
@@ -342,7 +362,7 @@ def test_discover_reads_dist_name_once_per_entry() -> None:
     cap = _cap("once_dist_job")
     ep = _FakeEP("once-dist", "once_dist.capabilities", dist, _mod(cap))
     res = discover(points=[ep])
-    assert res.broken == {}
+    assert _by_name(res.broken) == {}
     assert res.found == {"once_dist_job": cap}
     assert res.sources == {"once_dist_job": ("once-dist", "once-dist")}
     assert dist.reads == 1
@@ -420,6 +440,7 @@ def _hostile_entry_cases() -> list[tuple[str, object, str, str]]:
             raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
 
     class RaisingDistPropEP:
+        group = GROUP
         name = "mmm-hostile"
         value = "mmm_hostile.capabilities"
 
@@ -428,6 +449,7 @@ def _hostile_entry_cases() -> list[tuple[str, object, str, str]]:
             raise RuntimeError("dist property failed")
 
     class RaisingNamePropEP:
+        group = GROUP
         value = "mmm_hostile.capabilities"
         dist = SimpleNamespace(name="mmm-hostile")
 
@@ -436,6 +458,7 @@ def _hostile_entry_cases() -> list[tuple[str, object, str, str]]:
             raise RuntimeError("ep.name failed")
 
     class RaisingValuePropEP:
+        group = GROUP
         name = "mmm-hostile"
         dist = SimpleNamespace(name="mmm-hostile")
 
@@ -651,8 +674,8 @@ def test_discover_entry_isolation_principle(
     assert set(res.found) == {"aaa_job", "zzz_job"}, case_id
     assert res.sources["aaa_job"] == ("aaa-good", "aaa-good")
     assert res.sources["zzz_job"] == ("zzz-good", "zzz-good")
-    assert set(res.broken) == {expected_broken_key}, case_id
-    reason = res.broken[expected_broken_key]
+    assert set(_by_name(res.broken)) == {expected_broken_key}, case_id
+    reason = _by_name(res.broken)[expected_broken_key]
     assert type(reason) is str
     assert len(reason) <= 256
     if expected_prefix:
@@ -740,7 +763,7 @@ def test_discover_accepts_boolean_property_schema() -> None:
         params={"type": "object", "properties": {"payload": True}},
     )
     res = discover(points=[_ep("schema-pkg", cap)])
-    assert res.broken == {}
+    assert _by_name(res.broken) == {}
     assert res.found == {"passthrough": cap}
     assert res.sources == {"passthrough": ("schema-pkg", "schema-pkg")}
 
@@ -760,9 +783,9 @@ def test_discover_rejects_spoofed_boolean_schema_without_poisoning_healthy_entry
         res = discover(points=[_ep("bad-schema", spoofed), _ep("good-pkg", healthy)])
         assert res.found == {"shared": healthy}
         assert res.sources == {"shared": ("good-pkg", "good-pkg")}
-        assert set(res.broken) == {"bad-schema"}
-        assert res.broken["bad-schema"].startswith("AssertionError(")
-        assert "rule 2:" in res.broken["bad-schema"]
+        assert set(_by_name(res.broken)) == {"bad-schema"}
+        assert _by_name(res.broken)["bad-schema"].startswith("AssertionError(")
+        assert "rule 2:" in _by_name(res.broken)["bad-schema"]
 
 
 def test_discover_ownership_enforced_regardless_of_order() -> None:
@@ -775,8 +798,8 @@ def test_discover_ownership_enforced_regardless_of_order() -> None:
     res = discover(points=pts, reserved=reserved)
     assert set(res.found) == {"fold"}
     assert res.sources["fold"] == ("precis-bio", "precis-bio")
-    assert res.broken["aaa-spoof"] == "name fold owned by precis-bio"
-    assert res.broken["zzz-spoof"] == "name mail_poll owned by precis"
+    assert _by_name(res.broken)["aaa-spoof"] == "name fold owned by precis-bio"
+    assert _by_name(res.broken)["zzz-spoof"] == "name mail_poll owned by precis"
 
 
 def test_discover_non_owner_rejected_even_when_owner_absent() -> None:
@@ -785,7 +808,7 @@ def test_discover_non_owner_rejected_even_when_owner_absent() -> None:
         reserved={"fold": "precis-bio"},
     )
     assert res.found == {}
-    assert res.broken == {"other-pkg": "name fold owned by precis-bio"}
+    assert _by_name(res.broken) == {"other-pkg": "name fold owned by precis-bio"}
 
 
 def test_discover_clash_between_two_non_owners() -> None:
@@ -797,7 +820,7 @@ def test_discover_clash_between_two_non_owners() -> None:
         ]
     )
     assert set(res.found) == {"unique_job"}
-    assert set(res.broken) == {"pkg-a", "pkg-b"}
+    assert set(_by_name(res.broken)) == {"pkg-a", "pkg-b"}
 
 
 def test_discover_owner_duplicate_in_one_tuple_or_two_entry_points() -> None:
@@ -807,7 +830,7 @@ def test_discover_owner_duplicate_in_one_tuple_or_two_entry_points() -> None:
         reserved={"fold": "precis-bio"},
     )
     assert res_tuple.found == {}
-    assert "precis-bio" in res_tuple.broken
+    assert "precis-bio" in _by_name(res_tuple.broken)
 
     # Under two entry points from the same owner -> both in broken, held (not in found)
     res_two = discover(
@@ -819,10 +842,7 @@ def test_discover_owner_duplicate_in_one_tuple_or_two_entry_points() -> None:
     )
     assert res_two.found == {}
     assert len(res_two.broken) == 2
-    assert set(res_two.broken) == {
-        "precis-bio (precis_bio.caps_a)",
-        "precis-bio (precis_bio.caps_b)",
-    }
+    assert set(res_two.broken) == {"#0 precis-bio", "#1 precis-bio"}
 
 
 def test_discover_caching_and_clear(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -893,7 +913,7 @@ def test_discover_real_installed_metadata_end_to_end(
     monkeypatch.syspath_prepend(str(tmp_path))
     try:
         res = discover()
-        assert res.broken == {}
+        assert _by_name(res.broken) == {}
         assert "demo_task" in res.found
         assert res.sources["demo_task"] == ("demo-family", "demo-family")
     finally:
@@ -954,8 +974,8 @@ def test_discover_invalid_utf8_metadata_isolated_from_healthy_dist(
             res = discover()
         assert set(res.found) == {"good_task"}
         assert res.sources["good_task"] == ("good-family", "good-family")
-        assert set(res.broken) == {"bad-family"}
-        assert res.broken["bad-family"].startswith("UnicodeDecodeError(")
+        assert set(_by_name(res.broken)) == {"bad-family"}
+        assert _by_name(res.broken)["bad-family"].startswith("UnicodeDecodeError(")
         assert len(caplog.records) == 1
         assert caplog.records[0].levelno == logging.ERROR
     finally:
@@ -963,3 +983,262 @@ def test_discover_invalid_utf8_metadata_isolated_from_healthy_dist(
         for mod in list(sys.modules):
             if mod in ("good_family", "bad_family") or mod.startswith(("good_family.", "bad_family.")):
                 sys.modules.pop(mod, None)
+
+
+# --- Rewrite: codex round 4 findings (a) to (d) -------------------------------
+
+
+def _write_family(root: Path, dist: str, entry_line: str, *, module: str | None = None) -> None:
+    if module is not None:
+        pkg = root / module
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "capabilities.py").write_text(
+            "from mcp_dispatch_jobs.declare import Capability, Kinds\n"
+            f"CAPABILITIES = (Capability(name='{module}_task', summary='Run', "
+            f"handler='{module}.worker:run', params={{'type': 'object'}}, needs=(Kinds(),)),)\n",
+            encoding="utf-8",
+        )
+    info = root / f"{dist.replace('-', '_')}-0.1.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: {dist}\nVersion: 0.1.0\n", encoding="utf-8"
+    )
+    (info / "entry_points.txt").write_text(f"[{GROUP}]\n{entry_line}\n", encoding="utf-8")
+
+
+def test_rewrite_a_malformed_entry_points_line_guards_enumeration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """(a) A line without '=' makes stdlib enumeration raise; discover() still returns."""
+    clear()
+    _write_family(tmp_path, "okay-family", "okay-family = okay_family.capabilities", module="okay_family")
+    _write_family(tmp_path, "malformed-family", "missing-equals-line")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        with pytest.raises(BaseException):  # the stdlib itself raises on this metadata
+            list(importlib.metadata.entry_points(group=GROUP))
+        with caplog.at_level(logging.ERROR, logger="mcp_dispatch_jobs.discover"):
+            res = discover()
+        assert res.found == {}
+        assert res.sources == {}
+        assert list(res.broken) == ["<enumeration>"]
+        reason = res.broken["<enumeration>"]
+        assert type(reason) is str and 0 < len(reason) <= 256
+        assert len(caplog.records) == 1 and caplog.records[0].levelno == logging.ERROR
+
+        # A failed enumeration is not cached: repair the metadata and discover again.
+        info = tmp_path / "malformed_family-0.1.0.dist-info" / "entry_points.txt"
+        info.write_text(f"[{GROUP}]\n", encoding="utf-8")
+        res2 = discover()
+        assert set(res2.found) == {"okay_family_task"}
+        assert res2.broken == {}
+    finally:
+        clear()
+        for mod in list(sys.modules):
+            if mod == "okay_family" or mod.startswith("okay_family."):
+                sys.modules.pop(mod, None)
+
+
+def test_rewrite_a_enumeration_guard_constant_fallback_and_propagation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CustomBaseError(BaseException):
+        def __repr__(self) -> str:
+            raise RuntimeError("repr failed")
+
+    def raising_entry_points(*, group: str):
+        raise CustomBaseError()
+
+    clear()
+    monkeypatch.setattr(importlib.metadata, "entry_points", raising_entry_points)
+    try:
+        res = discover()
+        assert dict(res.broken) == {"<enumeration>": "<unformattable error>"}
+        assert res.found == {}
+
+        # Supplied points are enumerated under the same guard.
+        class RaisingIterable:
+            def __iter__(self):
+                raise ImportError("points iter failed")
+
+        res_pts = discover(points=RaisingIterable())
+        assert dict(res_pts.broken) == {"<enumeration>": "ImportError('points iter failed')"}
+
+        for exc in (KeyboardInterrupt(), SystemExit(3)):
+            def abort(*, group: str, _exc=exc):
+                raise _exc
+
+            monkeypatch.setattr(importlib.metadata, "entry_points", abort)
+            with pytest.raises(type(exc)):
+                discover()
+    finally:
+        clear()
+
+
+class _RaisingValueEP:
+    """Codex round 4: `value` raises AttributeError (getattr with a default would swallow it)."""
+
+    group = GROUP
+
+    def __init__(self, name: str, cap_name: str) -> None:
+        self.name = name
+        self.dist = SimpleNamespace(name=name)
+        self.loads = 0
+        self._cap_name = cap_name
+
+    @property
+    def value(self) -> str:
+        raise AttributeError("value getter failed")
+
+    def load(self):
+        self.loads += 1
+        return _mod(_cap(self._cap_name))
+
+
+def test_rewrite_b_raising_value_getter_is_failure_not_none(caplog: pytest.LogCaptureFixture) -> None:
+    """(b) The raising getter fails the entry before load(); the healthy `shared` survives."""
+    bad = _RaisingValueEP("aaa-bad", "shared")
+    healthy = _cap("shared")
+    with caplog.at_level(logging.ERROR, logger="mcp_dispatch_jobs.discover"):
+        res = discover(points=[bad, _ep("good-pkg", healthy)])
+    assert bad.loads == 0
+    assert res.found == {"shared": healthy}
+    assert res.sources == {"shared": ("good-pkg", "good-pkg")}
+    assert dict(res.broken) == {"#0 aaa-bad": "AttributeError('value getter failed')"}
+    assert len(caplog.records) == 1
+
+
+def test_rewrite_b_broken_entry_cannot_take_healthy_entrys_name() -> None:
+    """(b) A broken entry sharing the healthy entry's name gets its own positional key."""
+    healthy = _cap("alpha")
+    bad = _RaisingValueEP("pkg-a", "alpha")
+    res = discover(points=[bad, _ep("pkg-a", healthy)])
+    assert bad.loads == 0
+    assert res.found == {"alpha": healthy}
+    assert res.sources == {"alpha": ("pkg-a", "pkg-a")}
+    assert dict(res.broken) == {"#0 pkg-a": "AttributeError('value getter failed')"}
+
+
+def _assert_plain_values(out: object) -> None:
+    import dataclasses
+
+    assert dataclasses.is_dataclass(out) and not callable(out)
+    for f in dataclasses.fields(out):
+        assert not callable(getattr(out, f.name)), f.name
+    assert out.name is None or type(out.name) is str
+    assert type(out.sort_key) is str
+    assert type(out.dist) is str
+    if out.caps is None:
+        assert type(out.reason) is str
+    else:
+        assert out.reason is None
+        assert type(out.caps) is tuple
+        for pair in out.caps:
+            assert type(pair) is tuple and type(pair[0]) is str and type(pair[1]) is Capability
+
+
+def test_rewrite_c_per_entry_function_returns_values() -> None:
+    """(c) The one per-entry function returns plain values, success or failure."""
+    from mcp_dispatch_jobs import discover as dmod
+
+    cap = _cap("alpha")
+    ok = dmod._inspect(_ep("pkg-a", cap), GROUP, {})
+    _assert_plain_values(ok)
+    assert (ok.name, ok.sort_key, ok.dist, ok.caps, ok.reason) == ("pkg-a", "pkg-a", "pkg-a", (("alpha", cap),), None)
+
+    def boom():
+        raise ImportError("no mod")
+
+    bad = dmod._inspect(_FakeEP("pkg-b", "pkg_b.capabilities", SimpleNamespace(name="pkg-b"), boom), GROUP, {})
+    _assert_plain_values(bad)
+    assert (bad.name, bad.caps, bad.reason) == ("pkg-b", None, "ImportError('no mod')")
+
+    wrong_group = dmod._inspect(_ep("pkg-c", cap), "other.group", {})
+    _assert_plain_values(wrong_group)
+    assert wrong_group.caps is None and wrong_group.reason.startswith("ValueError(")
+
+
+def test_rewrite_c_caller_touches_nothing_on_the_entry_afterwards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """(c) Once the per-entry function returns, the caller never reads or calls the entry."""
+    from mcp_dispatch_jobs import discover as dmod
+
+    violations: list[str] = []
+    returned: list[object] = []
+
+    class SealableEP:
+        def __init__(self, name: str, *caps: Capability) -> None:
+            self.sealed = False
+            self.name = name
+            self.value = f"{name.replace('-', '_')}.capabilities"
+            self.group = GROUP
+            self.dist = SimpleNamespace(name=name)
+            self.loader = _mod(*caps)
+
+        def __getattribute__(self, attr: str):
+            if attr != "sealed" and object.__getattribute__(self, "sealed"):
+                violations.append(attr)
+            return object.__getattribute__(self, attr)
+
+        def load(self):
+            return self.loader
+
+    real_inspect = dmod._inspect
+
+    def sealing_inspect(ep, group, reserved):
+        out = real_inspect(ep, group, reserved)
+        object.__setattr__(ep, "sealed", True)
+        returned.append(out)
+        return out
+
+    monkeypatch.setattr(dmod, "_inspect", sealing_inspect)
+    pts = [SealableEP("pkg-z", _cap("z")), SealableEP("pkg-a", _cap("shared")), SealableEP("pkg-b", _cap("shared"))]
+    res = discover(points=pts)
+    assert violations == []
+    assert len(returned) == 3
+    for out in returned:
+        _assert_plain_values(out)
+    assert set(res.found) == {"z"}
+    assert set(res.broken) == {"#1 pkg-a", "#2 pkg-b"}
+
+
+def test_rewrite_d_literal_disambiguated_name_cannot_overwrite_a_record(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """(d) Codex's three colliding display keys, plus a name that mimics the positional key."""
+
+    def failing(name: str, msg: str) -> _FakeEP:
+        def boom():
+            raise ImportError(msg)
+
+        return _FakeEP(name, "dup.capabilities", SimpleNamespace(name=name), boom)
+
+    pts = [
+        failing("dup", "first"),
+        failing("dup", "second"),
+        failing("dup (a)", "third"),
+        failing("#0 dup", "fourth"),
+        _ep("good-pkg", _cap("good_job")),
+    ]
+    with caplog.at_level(logging.ERROR, logger="mcp_dispatch_jobs.discover"):
+        res = discover(points=pts)
+    assert set(res.found) == {"good_job"}
+    assert dict(res.broken) == {
+        "#0 dup": "ImportError('first')",
+        "#1 dup": "ImportError('second')",
+        "#2 dup (a)": "ImportError('third')",
+        "#3 #0 dup": "ImportError('fourth')",
+    }
+    assert len(caplog.records) == len(res.broken) == 4
+
+
+def test_rewrite_rule_reasons_are_truncated() -> None:
+    """Round 4 follow-up: ownership and clash reasons are bounded too."""
+    long_name = "n" * 300
+    owned = discover(points=[_ep("other-pkg", _cap(long_name))], reserved={long_name: "owner-pkg"})
+    (reason,) = owned.broken.values()
+    assert reason.startswith("name nnn") and len(reason) <= 256
+
+    clash = discover(points=[_ep("pkg-a", _cap(long_name)), _ep("pkg-b", _cap(long_name))])
+    assert len(clash.broken) == 2
+    assert all(r.startswith("clashing declarations") and len(r) <= 256 for r in clash.broken.values())
