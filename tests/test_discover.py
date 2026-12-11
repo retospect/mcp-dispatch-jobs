@@ -1,5 +1,6 @@
 """Tests for mcp_dispatch_jobs.discover (discovery, ownership, clashes, caching)."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import importlib.metadata
 import logging
@@ -171,6 +172,310 @@ def test_discover_getattr_raising_on_capabilities_is_recorded_as_broken(
     assert calls == ["CAPABILITIES"]
     assert len(caplog.records) == 1
     assert caplog.records[0].levelno == logging.ERROR
+
+
+def test_discover_capabilities_tuple_subclass_raising_on_iter_is_broken(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class RaisingIterTuple(tuple):
+        def __iter__(self):
+            raise ImportError("lazy dep missing on iteration")
+
+    bad_mod = SimpleNamespace(CAPABILITIES=RaisingIterTuple((_cap("never_seen"),)))
+    pts = [
+        _FakeEP(
+            "bad-tuple",
+            "bad_tuple.capabilities",
+            SimpleNamespace(name="bad-tuple"),
+            bad_mod,
+        ),
+        _ep("zgood", _cap("good_job")),
+    ]
+    with caplog.at_level(logging.ERROR, logger="mcp_dispatch_jobs.discover"):
+        res = discover(points=pts)
+
+    assert set(res.found) == {"good_job"}
+    assert res.sources["good_job"] == ("zgood", "zgood")
+    assert res.broken == {"bad-tuple": "ImportError: lazy dep missing on iteration"}
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.ERROR
+
+
+def test_discover_capabilities_tuple_subclass_copied_once() -> None:
+    class SingleUseTuple(tuple):
+        def __init__(self, items):
+            self.iter_count = 0
+
+        def __iter__(self):
+            self.iter_count += 1
+            if self.iter_count > 1:
+                raise ImportError("must not iterate CAPABILITIES more than once")
+            return super().__iter__()
+
+    cap = _cap("once_job")
+    raw = SingleUseTuple((cap,))
+    pts = [
+        _FakeEP(
+            "once-pkg",
+            "once_pkg.capabilities",
+            SimpleNamespace(name="once-pkg"),
+            SimpleNamespace(CAPABILITIES=raw),
+        )
+    ]
+    res = discover(points=pts, reserved={"once_job": "once-pkg"})
+    assert res.broken == {}
+    assert res.found == {"once_job": cap}
+    assert res.sources == {"once_job": ("once-pkg", "once-pkg")}
+    assert raw.iter_count == 1
+
+
+def test_discover_unformattable_exception_int_str_limit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def boom():
+        raise ValueError(10**5000)
+
+    pts = [
+        _FakeEP("huge-int", "huge_int.capabilities", SimpleNamespace(name="huge-int"), boom),
+        _ep("zgood", _cap("good_job")),
+    ]
+    with caplog.at_level(logging.ERROR, logger="mcp_dispatch_jobs.discover"):
+        res = discover(points=pts)
+
+    assert set(res.found) == {"good_job"}
+    assert res.sources["good_job"] == ("zgood", "zgood")
+    assert res.broken == {"huge-int": f"ValueError: {ValueError!r}"}
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.ERROR
+
+
+def test_discover_unformattable_exception_bad_str(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class BadStrError(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("str exploded")
+
+    class BadReprMeta(type):
+        def __repr__(cls) -> str:
+            raise RuntimeError("repr exploded")
+
+    class BadStrAndReprError(Exception, metaclass=BadReprMeta):
+        def __str__(self) -> str:
+            raise RuntimeError("str exploded")
+
+    def boom_str():
+        raise BadStrError("hidden")
+
+    def boom_both():
+        raise BadStrAndReprError("hidden")
+
+    pts = [
+        _FakeEP("bad-str", "bad_str.capabilities", SimpleNamespace(name="bad-str"), boom_str),
+        _FakeEP("bad-both", "bad_both.capabilities", SimpleNamespace(name="bad-both"), boom_both),
+        _ep("zgood", _cap("good_job")),
+    ]
+    with caplog.at_level(logging.ERROR, logger="mcp_dispatch_jobs.discover"):
+        res = discover(points=pts)
+
+    assert set(res.found) == {"good_job"}
+    assert res.sources["good_job"] == ("zgood", "zgood")
+    assert res.broken["bad-str"] == f"BadStrError: {BadStrError!r}"
+    assert res.broken["bad-both"] == "BadStrAndReprError: <unformattable>"
+    assert len(caplog.records) == 2
+    assert all(r.levelno == logging.ERROR for r in caplog.records)
+
+
+def _hostile_entry_cases() -> list[tuple[str, _FakeEP, str]]:
+    class BadIterTuple(tuple):
+        def __iter__(self):
+            raise ImportError("iter failed")
+
+    class MidIterHugeIntTuple(tuple):
+        def __iter__(self):
+            yield _cap("partial_job")
+            raise ValueError(10**5000)
+
+    class EvilClassObj:
+        @property
+        def __class__(self):
+            raise RuntimeError("class check failed")
+
+    class BadStrError(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("str failed")
+
+    class EvilFormatStr(str):
+        def __format__(self, spec: str) -> str:
+            raise RuntimeError("format failed")
+
+    class EvilFormatError(Exception):
+        def __str__(self) -> str:
+            return EvilFormatStr("formatted-payload")
+
+    class BadParamsMapping(Mapping):
+        def __getitem__(self, key):
+            raise RuntimeError("getitem failed")
+
+        def __iter__(self):
+            raise RuntimeError("mapping iter failed")
+
+        def __len__(self) -> int:
+            return 1
+
+    class BadNeedsTuple(tuple):
+        def __iter__(self):
+            raise ImportError("needs iter failed")
+
+    class RaisingNameCap(Capability):
+        def __getattribute__(self, attr: str):
+            if attr == "name":
+                raise RuntimeError("name property failed")
+            return super().__getattribute__(attr)
+
+    getattr_mod = ModuleType("hostile_getattr.capabilities")
+
+    def _mod_getattr(name: str):
+        raise ImportError(f"missing {name}")
+
+    getattr_mod.__getattr__ = _mod_getattr  # type: ignore[attr-defined]
+
+    def _make_ep(loader) -> _FakeEP:
+        return _FakeEP(
+            "mmm-hostile",
+            "mmm_hostile.capabilities",
+            SimpleNamespace(name="mmm-hostile"),
+            loader,
+        )
+
+    return [
+        ("load-import-error", _make_ep(lambda: (_ for _ in ()).throw(ImportError("no mod"))), "ImportError"),
+        ("load-huge-int-value-error", _make_ep(lambda: (_ for _ in ()).throw(ValueError(10**5000))), "ValueError"),
+        ("load-bad-str-error", _make_ep(lambda: (_ for _ in ()).throw(BadStrError("x"))), "BadStrError"),
+        ("load-evil-format-str", _make_ep(lambda: (_ for _ in ()).throw(EvilFormatError("x"))), "EvilFormatError"),
+        ("getattr-import-error", _make_ep(getattr_mod), "ImportError"),
+        ("caps-tuple-sub-iter", _make_ep(SimpleNamespace(CAPABILITIES=BadIterTuple())), "ImportError"),
+        (
+            "caps-tuple-sub-mid-iter-huge-int",
+            _make_ep(SimpleNamespace(CAPABILITIES=MidIterHugeIntTuple())),
+            "ValueError",
+        ),
+        ("caps-evil-class-descriptor", _make_ep(SimpleNamespace(CAPABILITIES=EvilClassObj())), "RuntimeError"),
+        (
+            "validation-bad-params-mapping",
+            _make_ep(SimpleNamespace(CAPABILITIES=(_cap("bad_p", params=BadParamsMapping()),))),
+            "RuntimeError",
+        ),
+        (
+            "validation-bad-needs-tuple",
+            _make_ep(SimpleNamespace(CAPABILITIES=(_cap("bad_n", needs=BadNeedsTuple()),))),
+            "ImportError",
+        ),
+        (
+            "validation-raising-cap-name",
+            _make_ep(
+                SimpleNamespace(
+                    CAPABILITIES=(
+                        RaisingNameCap(
+                            name="ignored",
+                            summary="Run",
+                            handler="pkg.mod:run",
+                            params={"type": "object"},
+                        ),
+                    )
+                )
+            ),
+            "RuntimeError",
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("case_id", "hostile_ep", "expected_prefix"),
+    _hostile_entry_cases(),
+    ids=[c[0] for c in _hostile_entry_cases()],
+)
+def test_discover_entry_isolation_principle(
+    case_id: str,
+    hostile_ep: _FakeEP,
+    expected_prefix: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """No single entry point can abort discover() or drop another entry."""
+    pts = [
+        _ep("aaa-good", _cap("aaa_job")),
+        hostile_ep,
+        _ep("zzz-good", _cap("zzz_job")),
+    ]
+    with caplog.at_level(logging.ERROR, logger="mcp_dispatch_jobs.discover"):
+        res = discover(points=pts)
+
+    assert set(res.found) == {"aaa_job", "zzz_job"}, case_id
+    assert res.sources["aaa_job"] == ("aaa-good", "aaa-good")
+    assert res.sources["zzz_job"] == ("zzz-good", "zzz-good")
+    assert set(res.broken) == {"mmm-hostile"}, case_id
+    reason = res.broken["mmm-hostile"]
+    assert type(reason) is str
+    assert reason.startswith(f"{expected_prefix}:")
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.ERROR
+
+
+@pytest.mark.parametrize("exc_factory", [lambda: KeyboardInterrupt(), lambda: SystemExit(2)])
+def test_discover_propagates_base_exceptions(exc_factory) -> None:
+    expected_type = type(exc_factory())
+
+    # 1. Raised at load time
+    def boom_load():
+        raise exc_factory()
+
+    with pytest.raises(expected_type):
+        discover(
+            points=[
+                _FakeEP("abort-ep", "abort_ep.capabilities", SimpleNamespace(name="abort-ep"), boom_load),
+                _ep("zgood", _cap("good_job")),
+            ]
+        )
+
+    # 2. Raised during CAPABILITIES iteration
+    class AbortTuple(tuple):
+        def __iter__(self):
+            raise exc_factory()
+
+    with pytest.raises(expected_type):
+        discover(
+            points=[
+                _FakeEP(
+                    "abort-ep",
+                    "abort_ep.capabilities",
+                    SimpleNamespace(name="abort-ep"),
+                    SimpleNamespace(CAPABILITIES=AbortTuple()),
+                ),
+                _ep("zgood", _cap("good_job")),
+            ]
+        )
+
+    # 3. Raised while formatting an exception
+    class AbortStrError(Exception):
+        def __str__(self) -> str:
+            raise exc_factory()
+
+    def boom_str():
+        raise AbortStrError()
+
+    with pytest.raises(expected_type):
+        discover(
+            points=[
+                _FakeEP("abort-ep", "abort_ep.capabilities", SimpleNamespace(name="abort-ep"), boom_str),
+                _ep("zgood", _cap("good_job")),
+            ]
+        )
+
+    doc = discover.__doc__ or ""
+    assert "Exception" in doc
+    assert "BaseException" in doc
+    assert "KeyboardInterrupt" in doc
+    assert "SystemExit" in doc
 
 
 def test_discover_accepts_boolean_property_schema() -> None:

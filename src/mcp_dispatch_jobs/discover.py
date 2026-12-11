@@ -39,6 +39,23 @@ def _sort_key(ep: object) -> tuple[str, str, str]:
     return (name, dist_name, value)
 
 
+def _format_exception(exc: Exception) -> str:
+    """Format an exception as '<TypeName>: <detail>' without letting formatting raise."""
+    exc_type = type(exc)
+    try:
+        type_name = str.__str__(str(exc_type.__name__))
+    except Exception:
+        type_name = "Exception"
+    try:
+        detail = str.__str__(str(exc))
+    except Exception:
+        try:
+            detail = str.__str__(repr(exc_type))
+        except Exception:
+            detail = "<unformattable>"
+    return f"{type_name}: {detail}"
+
+
 def _format_broken(entries: list[tuple[str, str, str]]) -> _Mapping[str, str]:
     name_counts: dict[str, int] = {}
     for ep_name, _, _ in entries:
@@ -72,11 +89,11 @@ def _run_discover(
     ordered = sorted(raw_points, key=_sort_key)
 
     broken_entries: list[tuple[str, str, str]] = []
-    # Valid entries surviving pass 1: (ep_name, ep_value, dist_name, caps)
-    loaded_entries: list[tuple[str, str, str, tuple[_Capability, ...]]] = []
+    # Valid entries surviving pass 1: (ep_name, ep_value, dist_name, ((cap_name, cap), ...))
+    loaded_entries: list[tuple[str, str, str, tuple[tuple[str, _Capability], ...]]] = []
 
     for ep in ordered:
-        ep_name: str = getattr(ep, "name", "")
+        ep_name: str = getattr(ep, "name", "") or ""
         ep_value: str = getattr(ep, "value", "") or ""
         dist = getattr(ep, "dist", None)
         dist_name: str | None = getattr(dist, "name", None) if dist is not None else None
@@ -102,60 +119,53 @@ def _run_discover(
             broken_entries.append((ep_name, ep_value, reason))
             continue
 
+        ownership_reason: str | None = None
         try:
             mod = ep.load()
-            caps = mod.CAPABILITIES
-        except Exception as exc:
-            reason = f"{type(exc).__name__}: {exc}"
-            _logger.error("Skipping broken capability entry %r: %s", ep_name, reason)
-            broken_entries.append((ep_name, ep_value, reason))
-            continue
+            raw_caps = mod.CAPABILITIES
+            if not isinstance(raw_caps, tuple):
+                raise TypeError(
+                    f"CAPABILITIES must be a tuple, got {type(raw_caps).__name__}"
+                )
+            caps = tuple(raw_caps)
 
-        if not isinstance(caps, tuple):
-            reason = f"TypeError: CAPABILITIES must be a tuple, got {type(caps).__name__}"
-            _logger.error("Skipping broken capability entry %r: %s", ep_name, reason)
-            broken_entries.append((ep_name, ep_value, reason))
-            continue
-
-        failed_reason: str | None = None
-        seen_in_tuple: set[str] = set()
-        for cap in caps:
-            try:
+            validated: list[tuple[str, _Capability]] = []
+            seen_in_tuple: set[str] = set()
+            for cap in caps:
                 _check_capability(cap)
-            except Exception as exc:
-                failed_reason = f"{type(exc).__name__}: {exc}"
-                break
-            if cap.name in seen_in_tuple:
-                failed_reason = f"ValueError: duplicate declaration of {cap.name!r} in {ep_name!r}"
-                break
-            seen_in_tuple.add(cap.name)
+                cap_name = str.__str__(cap.name)
+                if cap_name in seen_in_tuple:
+                    raise ValueError(
+                        f"duplicate declaration of {cap_name!r} in {ep_name!r}"
+                    )
+                seen_in_tuple.add(cap_name)
+                validated.append((cap_name, cap))
 
-        if failed_reason is not None:
-            _logger.error("Skipping broken capability entry %r: %s", ep_name, failed_reason)
-            broken_entries.append((ep_name, ep_value, failed_reason))
+            norm_dist = _normalize_dist(dist_name)
+            for cap_name, _ in validated:
+                if cap_name in reserved:
+                    owner = reserved[cap_name]
+                    if norm_dist != _normalize_dist(owner):
+                        ownership_reason = f"name {cap_name} owned by {owner}"
+                        break
+        except Exception as exc:
+            reason = _format_exception(exc)
+            _logger.error("Skipping broken capability entry %r: %s", ep_name, reason)
+            broken_entries.append((ep_name, ep_value, reason))
             continue
-
-        ownership_reason: str | None = None
-        norm_dist = _normalize_dist(dist_name)
-        for cap in caps:
-            if cap.name in reserved:
-                owner = reserved[cap.name]
-                if norm_dist != _normalize_dist(owner):
-                    ownership_reason = f"name {cap.name} owned by {owner}"
-                    break
 
         if ownership_reason is not None:
             _logger.error("Skipping broken capability entry %r: %s", ep_name, ownership_reason)
             broken_entries.append((ep_name, ep_value, ownership_reason))
             continue
 
-        loaded_entries.append((ep_name, ep_value, dist_name, caps))
+        loaded_entries.append((ep_name, ep_value, dist_name, tuple(validated)))
 
     # Pass 2: detect clashes across all surviving entries
     by_name: dict[str, list[int]] = {}
     for idx, (_, _, _, caps) in enumerate(loaded_entries):
-        for cap in caps:
-            by_name.setdefault(cap.name, []).append(idx)
+        for cap_name, _ in caps:
+            by_name.setdefault(cap_name, []).append(idx)
 
     clash_reasons: dict[int, str] = {}
     for cap_name, idxs in by_name.items():
@@ -179,9 +189,9 @@ def _run_discover(
             _logger.error("Skipping clashing capability entry %r: %s", ep_name, reason)
             broken_entries.append((ep_name, ep_value, reason))
             continue
-        for cap in caps:
-            found[cap.name] = cap
-            sources[cap.name] = (ep_name, dist_name)
+        for cap_name, cap in caps:
+            found[cap_name] = cap
+            sources[cap_name] = (ep_name, dist_name)
 
     return Discovery(
         found=_MappingProxyType(found),
@@ -196,7 +206,15 @@ def discover(
     points=None,
     reserved: _Mapping[str, str] = _EMPTY_RESERVED,
 ) -> Discovery:
-    """Discover and validate capability manifests registered under ``group``."""
+    """Discover and validate capability manifests registered under ``group``.
+
+    Each entry point is loaded, copied, validated, and formatted inside an
+    ``except Exception`` guard so no single broken entry point can abort
+    discovery or drop another entry. Failed entries are logged at ``ERROR``
+    and recorded in ``Discovery.broken``. ``BaseException`` subclasses that
+    are not ``Exception`` (such as ``KeyboardInterrupt`` and ``SystemExit``)
+    are not caught and propagate to the caller.
+    """
     if points is not None:
         return _run_discover(group, points, reserved)
 
