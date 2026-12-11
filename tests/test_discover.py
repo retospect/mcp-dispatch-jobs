@@ -100,7 +100,7 @@ def test_discover_results_are_read_only() -> None:
         res.sources["beta"] = ("b", "b")  # type: ignore[index]
 
 
-def test_discover_load_order_is_sorted_by_name() -> None:
+def test_discover_loads_in_input_order_and_sorts_results() -> None:
     order: list[str] = []
 
     def make_loader(ep_name: str, cap_name: str):
@@ -1242,3 +1242,74 @@ def test_rewrite_rule_reasons_are_truncated() -> None:
     clash = discover(points=[_ep("pkg-a", _cap(long_name)), _ep("pkg-b", _cap(long_name))])
     assert len(clash.broken) == 2
     assert all(r.startswith("clashing declarations") and len(r) <= 256 for r in clash.broken.values())
+
+
+class _MemDist(importlib.metadata.Distribution):
+    """In-memory distribution parsed by the stdlib (METADATA + entry_points.txt)."""
+
+    def __init__(self, files: dict[str, str]) -> None:
+        self._files = files
+
+    def read_text(self, filename):
+        return self._files.get(filename)
+
+    def locate_file(self, path):
+        raise FileNotFoundError(path)
+
+
+def _mem_dist(dist_name: str, ep_name: str, module: str) -> _MemDist:
+    return _MemDist(
+        {
+            "METADATA": f"Metadata-Version: 2.1\nName: {dist_name}\nVersion: 1.0\n",
+            "entry_points.txt": f"[{GROUP}]\n{ep_name} = {module}\n",
+        }
+    )
+
+
+def test_fix1_empty_distribution_and_entry_names_cannot_remove_healthy_capability(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    healthy_mod = ModuleType("fix1_healthy_caps")
+    healthy_mod.CAPABILITIES = (_cap("shared"),)  # type: ignore[attr-defined]
+    empty_mod = ModuleType("fix1_empty_caps")
+    empty_mod.CAPABILITIES = (_cap("shared"),)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fix1_healthy_caps", healthy_mod)
+    monkeypatch.setitem(sys.modules, "fix1_empty_caps", empty_mod)
+
+    healthy = _mem_dist("pkg-ok", "pkg-ok", "fix1_healthy_caps")
+    empty = _mem_dist("", "", "fix1_empty_caps")
+    (empty_ep,) = empty.entry_points
+    assert (empty_ep.name, empty.name) == ("", "")  # the stdlib really parses it so
+    pts = list(empty.entry_points) + list(healthy.entry_points)
+
+    with caplog.at_level(logging.ERROR, logger="mcp_dispatch_jobs.discover"):
+        res = discover(points=pts)
+
+    assert dict(res.found) == {"shared": healthy_mod.CAPABILITIES[0]}
+    assert dict(res.sources) == {"shared": ("pkg-ok", "pkg-ok")}
+    assert dict(res.broken) == {"#0 ": "ValueError('entry point has an empty name')"}
+    assert len(caplog.records) == 1
+
+    # An empty distribution name alone (entry name non-empty) is broken by itself too.
+    only_dist_empty = _FakeEP("pkg-x", "fix1_empty_caps", SimpleNamespace(name=""), empty_mod)
+    res2 = discover(points=[only_dist_empty, *healthy.entry_points])
+    assert set(res2.found) == {"shared"}
+    assert res2.sources["shared"] == ("pkg-ok", "pkg-ok")
+    assert dict(res2.broken) == {"#0 pkg-x": "ValueError(\"entry point's distribution has an empty name\")"}
+
+
+def test_fix1_successful_empty_repr_is_kept_not_replaced_by_fallback() -> None:
+    class EmptyReprError(Exception):
+        def __repr__(self) -> str:
+            return ""
+
+    def boom():
+        raise EmptyReprError("hidden")
+
+    pts = [
+        _FakeEP("empty-repr", "empty_repr.capabilities", SimpleNamespace(name="empty-repr"), boom),
+        _ep("zgood", _cap("good_job")),
+    ]
+    res = discover(points=pts)
+    assert set(res.found) == {"good_job"}
+    assert dict(res.broken) == {"#0 empty-repr": ""}

@@ -79,12 +79,16 @@ def _inspect(ep: object, group: str, reserved: _Mapping[str, str]) -> _Outcome:
     dist = ""
     try:
         name = _text(ep, "name")
+        if not name:
+            raise ValueError("entry point has an empty name")
         value = _text(ep, "value")
         ep_group = _text(ep, "group")
         raw_dist = getattr(ep, "dist")
         if raw_dist is None:
             raise ValueError("entry point has no distribution")
         dist = _text(raw_dist, "name")
+        if not dist:
+            raise ValueError("entry point's distribution has an empty name")
         if ep_group != group:
             raise ValueError(f"entry point group {ep_group!r} is not {group!r}")
         if _norm(name) != _norm(dist):
@@ -135,7 +139,8 @@ def _run(group: str, points: object, reserved: _Mapping[str, str]) -> tuple[Disc
     loaded = []
     for out, pos in staged:
         if out.caps is None:
-            fail(pos, out.name, out.reason or _FALLBACK_REASON)
+            # Rule 4: a successfully formatted reason is used even when empty.
+            fail(pos, out.name, out.reason if out.reason is not None else _FALLBACK_REASON)
         else:
             loaded.append((out, pos))
 
