@@ -2,7 +2,7 @@
 
 Declarative job capability manifests, entry-point discovery, and validation helpers.
 
-Standard library only at runtime (`requires-python >= 3.10`, no dependencies, no extras).
+Standard library only at runtime (`requires-python >= 3.11`, no dependencies, no extras).
 
 ## Surface (0.1 — Slice 1)
 
@@ -29,6 +29,8 @@ The entry-point name must match the distribution's normalised project name, and 
 
 ## Development
 
+Requires Python >= 3.11 (the test suite uses stdlib `tomllib`) and `pytest`. Run the suite from a checkout with `PYTHONPATH=src` (or after an editable install such as `pip install -e . --no-build-isolation`):
+
 ```sh
-python3 -m pytest -q
+PYTHONPATH=src python3 -m pytest -q
 ```

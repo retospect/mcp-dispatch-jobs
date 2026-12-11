@@ -108,9 +108,9 @@ def check_capability(cap: _Capability) -> None:
         for prop_name, prop_schema in raw_props.items():
             if not isinstance(prop_name, str):
                 raise AssertionError(f"rule 2: params['properties'] key must be str, got {prop_name!r}")
-            if not isinstance(prop_schema, _Mapping):
+            if not isinstance(prop_schema, (_Mapping, bool)):
                 raise AssertionError(
-                    f"rule 2: params['properties'][{prop_name!r}] must be a mapping, "
+                    f"rule 2: params['properties'][{prop_name!r}] must be a mapping or bool, "
                     f"got {type(prop_schema).__name__}"
                 )
         props = raw_props

@@ -104,19 +104,13 @@ def _run_discover(
 
         try:
             mod = ep.load()
+            caps = mod.CAPABILITIES
         except Exception as exc:
             reason = f"{type(exc).__name__}: {exc}"
             _logger.error("Skipping broken capability entry %r: %s", ep_name, reason)
             broken_entries.append((ep_name, ep_value, reason))
             continue
 
-        if not hasattr(mod, "CAPABILITIES"):
-            reason = f"AttributeError: manifest {ep_name!r} has no CAPABILITIES"
-            _logger.error("Skipping broken capability entry %r: %s", ep_name, reason)
-            broken_entries.append((ep_name, ep_value, reason))
-            continue
-
-        caps = mod.CAPABILITIES
         if not isinstance(caps, tuple):
             reason = f"TypeError: CAPABILITIES must be a tuple, got {type(caps).__name__}"
             _logger.error("Skipping broken capability entry %r: %s", ep_name, reason)

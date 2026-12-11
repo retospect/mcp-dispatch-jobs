@@ -83,3 +83,4 @@ def test_pyproject_has_no_runtime_dependencies_or_extras() -> None:
     project = meta["project"]
     assert project.get("dependencies", []) == []
     assert "optional-dependencies" not in project
+    assert project.get("requires-python") == ">=3.11"

@@ -5,7 +5,7 @@ import importlib.metadata
 import logging
 from pathlib import Path
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import pytest
 
 from mcp_dispatch_jobs import GROUP
@@ -139,6 +139,49 @@ def test_discover_broken_entries_logged_and_skipped(caplog: pytest.LogCaptureFix
     assert res.broken["bad-type"].startswith("TypeError:")
     assert len(caplog.records) == 7
     assert all(r.levelno == logging.ERROR for r in caplog.records)
+
+
+def test_discover_getattr_raising_on_capabilities_is_recorded_as_broken(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[str] = []
+    bad_mod = ModuleType("broken_getattr.capabilities")
+
+    def _getattr(name: str):
+        calls.append(name)
+        raise ImportError(f"cannot lazily load {name}")
+
+    bad_mod.__getattr__ = _getattr  # type: ignore[attr-defined]
+
+    pts = [
+        _FakeEP(
+            "broken-getattr",
+            "broken_getattr.capabilities",
+            SimpleNamespace(name="broken-getattr"),
+            bad_mod,
+        ),
+        _ep("healthy-pkg", _cap("healthy_job")),
+    ]
+    with caplog.at_level(logging.ERROR, logger="mcp_dispatch_jobs.discover"):
+        res = discover(points=pts)
+
+    assert set(res.found) == {"healthy_job"}
+    assert res.sources["healthy_job"] == ("healthy-pkg", "healthy-pkg")
+    assert res.broken == {"broken-getattr": "ImportError: cannot lazily load CAPABILITIES"}
+    assert calls == ["CAPABILITIES"]
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.ERROR
+
+
+def test_discover_accepts_boolean_property_schema() -> None:
+    cap = _cap(
+        "passthrough",
+        params={"type": "object", "properties": {"payload": True}},
+    )
+    res = discover(points=[_ep("schema-pkg", cap)])
+    assert res.broken == {}
+    assert res.found == {"passthrough": cap}
+    assert res.sources == {"passthrough": ("schema-pkg", "schema-pkg")}
 
 
 def test_discover_ownership_enforced_regardless_of_order() -> None:

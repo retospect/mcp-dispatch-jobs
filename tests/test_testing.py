@@ -75,6 +75,23 @@ def test_check_capability_valid_cases() -> None:
     )
 
 
+def test_check_capability_accepts_boolean_property_schemas() -> None:
+    check_capability(
+        _valid_cap(
+            params={"type": "object", "properties": {"payload": True}},
+        )
+    )
+    check_capability(
+        _valid_cap(
+            params={
+                "type": "object",
+                "properties": {"payload": True, "forbidden": False},
+                "required": ["payload"],
+            },
+        )
+    )
+
+
 @pytest.mark.parametrize(
     "bad_name",
     ["", "RunJob", "1job", "_job", "run-job", "run job", "run_job\n", 123],
@@ -131,6 +148,8 @@ def test_rule_1_non_capability() -> None:
         {"type": "object", "properties": "bad"},
         {"type": "object", "properties": {1: {"type": "string"}}},
         {"type": "object", "properties": {"a": "not_a_schema"}},
+        {"type": "object", "properties": {"a": 1}},
+        {"type": "object", "properties": {"a": None}},
         {"type": "object", "properties": {"a": {}}, "required": "a"},
         {"type": "object", "properties": {"a": {}}, "required": [1]},
         {"type": "object", "properties": {"a": {}}, "required": ["a", "a"]},

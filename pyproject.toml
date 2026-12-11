@@ -9,7 +9,7 @@ description = "Declarative capability manifests, discovery, and validation for m
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = []
 
 [tool.hatch.build.targets.wheel]
