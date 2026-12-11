@@ -135,10 +135,10 @@ def test_discover_broken_entries_logged_and_skipped(caplog: pytest.LogCaptureFix
         "bad-type",
         "bad-api",
     }
-    assert res.broken["load-err"] == "ImportError: missing dependency"
-    assert res.broken["bad-api"].startswith("AssertionError: rule 4:")
-    assert res.broken["no-attr"].startswith("AttributeError:")
-    assert res.broken["bad-type"].startswith("TypeError:")
+    assert res.broken["load-err"] == "ImportError('missing dependency')"
+    assert res.broken["bad-api"].startswith("AssertionError('rule 4:")
+    assert res.broken["no-attr"].startswith("AttributeError(")
+    assert res.broken["bad-type"].startswith("TypeError(")
     assert len(caplog.records) == 7
     assert all(r.levelno == logging.ERROR for r in caplog.records)
 
@@ -169,7 +169,7 @@ def test_discover_getattr_raising_on_capabilities_is_recorded_as_broken(
 
     assert set(res.found) == {"healthy_job"}
     assert res.sources["healthy_job"] == ("healthy-pkg", "healthy-pkg")
-    assert res.broken == {"broken-getattr": "ImportError: cannot lazily load CAPABILITIES"}
+    assert res.broken == {"broken-getattr": "ImportError('cannot lazily load CAPABILITIES')"}
     assert calls == ["CAPABILITIES"]
     assert len(caplog.records) == 1
     assert caplog.records[0].levelno == logging.ERROR
@@ -197,7 +197,7 @@ def test_discover_capabilities_tuple_subclass_raising_on_iter_is_broken(
 
     assert set(res.found) == {"good_job"}
     assert res.sources["good_job"] == ("zgood", "zgood")
-    assert res.broken == {"bad-tuple": "ImportError: lazy dep missing on iteration"}
+    assert res.broken == {"bad-tuple": "ImportError('lazy dep missing on iteration')"}
     assert len(caplog.records) == 1
     assert caplog.records[0].levelno == logging.ERROR
 
@@ -250,35 +250,66 @@ def test_discover_unformattable_exception_int_str_limit(
 
     assert set(res.found) == {"good_job"}
     assert res.sources["good_job"] == ("zgood", "zgood")
-    assert res.broken == {"huge-int": f"ValueError: {ValueError!r}"}
+    assert res.broken == {"huge-int": "<unformattable error>"}
     assert len(caplog.records) == 1
     assert caplog.records[0].levelno == logging.ERROR
 
+    # With digit limit disabled, repr() succeeds and is truncated to a bounded length.
+    caplog.clear()
+    sys.set_int_max_str_digits(0)
+    try:
+        with caplog.at_level(logging.ERROR, logger="mcp_dispatch_jobs.discover"):
+            res_unbounded = discover(points=pts)
+    finally:
+        sys.set_int_max_str_digits(prev_limit)
 
-def test_discover_unformattable_exception_bad_str(
+    assert set(res_unbounded.found) == {"good_job"}
+    reason = res_unbounded.broken["huge-int"]
+    assert reason.startswith("ValueError(")
+    assert reason.endswith("...")
+    assert len(reason) <= 256
+
+
+def test_discover_unformattable_exception_bad_repr_and_truncation(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     class BadStrError(Exception):
         def __str__(self) -> str:
             raise RuntimeError("str exploded")
 
-    class BadReprMeta(type):
-        def __repr__(cls) -> str:
+    class BadReprError(Exception):
+        def __repr__(self) -> str:
             raise RuntimeError("repr exploded")
 
-    class BadStrAndReprError(Exception, metaclass=BadReprMeta):
-        def __str__(self) -> str:
-            raise RuntimeError("str exploded")
+    class CustomBaseError(BaseException):
+        pass
+
+    class BadReprBaseError(Exception):
+        def __repr__(self) -> str:
+            raise CustomBaseError("repr base exploded")
 
     def boom_str():
         raise BadStrError("hidden")
 
-    def boom_both():
-        raise BadStrAndReprError("hidden")
+    def boom_repr():
+        raise BadReprError("hidden")
+
+    def boom_repr_base():
+        raise BadReprBaseError("hidden")
+
+    def boom_long():
+        raise ValueError("x" * 2000)
 
     pts = [
         _FakeEP("bad-str", "bad_str.capabilities", SimpleNamespace(name="bad-str"), boom_str),
-        _FakeEP("bad-both", "bad_both.capabilities", SimpleNamespace(name="bad-both"), boom_both),
+        _FakeEP("bad-repr", "bad_repr.capabilities", SimpleNamespace(name="bad-repr"), boom_repr),
+        _FakeEP(
+            "bad-repr-base",
+            "bad_repr_base.capabilities",
+            SimpleNamespace(name="bad-repr-base"),
+            boom_repr_base,
+        ),
+        _FakeEP("long-err", "long_err.capabilities", SimpleNamespace(name="long-err"), boom_long),
         _ep("zgood", _cap("good_job")),
     ]
     with caplog.at_level(logging.ERROR, logger="mcp_dispatch_jobs.discover"):
@@ -286,9 +317,13 @@ def test_discover_unformattable_exception_bad_str(
 
     assert set(res.found) == {"good_job"}
     assert res.sources["good_job"] == ("zgood", "zgood")
-    assert res.broken["bad-str"] == f"BadStrError: {BadStrError!r}"
-    assert res.broken["bad-both"] == "BadStrAndReprError: <unformattable>"
-    assert len(caplog.records) == 2
+    assert res.broken["bad-str"] == "BadStrError('hidden')"
+    assert res.broken["bad-repr"] == "<unformattable error>"
+    assert res.broken["bad-repr-base"] == "<unformattable error>"
+    assert res.broken["long-err"].startswith("ValueError('xxx")
+    assert res.broken["long-err"].endswith("...")
+    assert len(res.broken["long-err"]) <= 256
+    assert len(caplog.records) == 4
     assert all(r.levelno == logging.ERROR for r in caplog.records)
 
 
@@ -328,17 +363,36 @@ def _hostile_entry_cases() -> list[tuple[str, object, str, str]]:
         def __class__(self):
             raise RuntimeError("class check failed")
 
-    class BadStrError(Exception):
-        def __str__(self) -> str:
-            raise RuntimeError("str failed")
+    class CustomBaseError(BaseException):
+        pass
+
+    class BadReprError(Exception):
+        def __repr__(self) -> str:
+            raise RuntimeError("repr failed")
+
+    class BadReprBaseError(Exception):
+        def __repr__(self) -> str:
+            raise CustomBaseError("repr base failed")
 
     class EvilFormatStr(str):
         def __format__(self, spec: str) -> str:
             raise RuntimeError("format failed")
 
-    class EvilFormatError(Exception):
-        def __str__(self) -> str:
-            return EvilFormatStr("formatted-payload")
+        def __len__(self) -> int:
+            raise RuntimeError("len failed")
+
+    class EvilFormatReprError(Exception):
+        def __repr__(self) -> str:
+            return EvilFormatStr("EvilFormatReprError('payload')")
+
+    class BaseIterTuple(tuple):
+        def __iter__(self):
+            raise CustomBaseError("base iter failed")
+
+    class RaisingBaseDistName:
+        @property
+        def name(self) -> str:
+            raise CustomBaseError("base dist.name failed")
 
     class BadParamsMapping(Mapping):
         def __getitem__(self, key):
@@ -422,28 +476,34 @@ def _hostile_entry_cases() -> list[tuple[str, object, str, str]]:
             "meta-dist-name-unicode-error",
             _FakeEP("mmm-hostile", "mmm_hostile.capabilities", RaisingDistName(), _mod()),
             "mmm-hostile",
-            "UnicodeDecodeError",
+            "UnicodeDecodeError(",
         ),
-        ("meta-dist-prop-error", RaisingDistPropEP(), "mmm-hostile", "RuntimeError"),
-        ("meta-ep-name-error", RaisingNamePropEP(), "", "RuntimeError"),
-        ("meta-ep-value-error", RaisingValuePropEP(), "mmm-hostile", "RuntimeError"),
+        (
+            "meta-dist-name-base-exception",
+            _FakeEP("mmm-hostile", "mmm_hostile.capabilities", RaisingBaseDistName(), _mod()),
+            "mmm-hostile",
+            "CustomBaseError(",
+        ),
+        ("meta-dist-prop-error", RaisingDistPropEP(), "mmm-hostile", "RuntimeError("),
+        ("meta-ep-name-error", RaisingNamePropEP(), "", "RuntimeError("),
+        ("meta-ep-value-error", RaisingValuePropEP(), "mmm-hostile", "RuntimeError("),
         (
             "meta-non-str-dist-name",
             _FakeEP("mmm-hostile", "mmm_hostile.capabilities", SimpleNamespace(name=123), _mod()),
             "mmm-hostile",
-            "TypeError",
+            "TypeError(",
         ),
         (
             "meta-non-str-ep-name",
             _FakeEP(123, "mmm_hostile.capabilities", SimpleNamespace(name="mmm-hostile"), _mod()),  # type: ignore[arg-type]
             "",
-            "TypeError",
+            "TypeError(",
         ),
         (
             "meta-evil-class-ep-name",
             _FakeEP(EvilClassObj(), "mmm_hostile.capabilities", SimpleNamespace(name="mmm-hostile"), _mod()),  # type: ignore[arg-type]
             "",
-            "TypeError",
+            "TypeError(",
         ),
         (
             "meta-evil-str-subclass-dist-name",
@@ -454,62 +514,98 @@ def _hostile_entry_cases() -> list[tuple[str, object, str, str]]:
                 _mod(),
             ),
             "mmm-hostile",
-            "ValueError",
+            "ValueError(",
         ),
         (
             "load-import-error",
             _make_ep(lambda: (_ for _ in ()).throw(ImportError("no mod"))),
             "mmm-hostile",
-            "ImportError",
+            "ImportError(",
+        ),
+        (
+            "load-custom-base-exception",
+            _make_ep(lambda: (_ for _ in ()).throw(CustomBaseError("non-Exception base"))),
+            "mmm-hostile",
+            "CustomBaseError(",
+        ),
+        (
+            "load-generator-exit",
+            _make_ep(lambda: (_ for _ in ()).throw(GeneratorExit())),
+            "mmm-hostile",
+            "GeneratorExit(",
         ),
         (
             "load-huge-int-value-error",
             _make_ep(lambda: (_ for _ in ()).throw(ValueError(10**5000))),
             "mmm-hostile",
-            "ValueError",
+            "",
         ),
         (
-            "load-bad-str-error",
-            _make_ep(lambda: (_ for _ in ()).throw(BadStrError("x"))),
+            "load-huge-msg-truncated",
+            _make_ep(lambda: (_ for _ in ()).throw(ValueError("z" * 5000))),
             "mmm-hostile",
-            "BadStrError",
+            "ValueError(",
         ),
         (
-            "load-evil-format-str",
-            _make_ep(lambda: (_ for _ in ()).throw(EvilFormatError("x"))),
+            "load-bad-repr-error",
+            _make_ep(lambda: (_ for _ in ()).throw(BadReprError("x"))),
             "mmm-hostile",
-            "EvilFormatError",
+            "<unformattable error>",
         ),
-        ("getattr-import-error", _make_ep(getattr_mod), "mmm-hostile", "ImportError"),
+        (
+            "load-bad-repr-base-exception",
+            _make_ep(lambda: (_ for _ in ()).throw(BadReprBaseError("x"))),
+            "mmm-hostile",
+            "<unformattable error>",
+        ),
+        (
+            "load-evil-format-repr-str",
+            _make_ep(lambda: (_ for _ in ()).throw(EvilFormatReprError("x"))),
+            "mmm-hostile",
+            "EvilFormatReprError(",
+        ),
+        ("getattr-import-error", _make_ep(getattr_mod), "mmm-hostile", "ImportError("),
         (
             "caps-tuple-sub-iter",
             _make_ep(SimpleNamespace(CAPABILITIES=BadIterTuple())),
             "mmm-hostile",
-            "ImportError",
+            "ImportError(",
+        ),
+        (
+            "caps-tuple-sub-base-exception",
+            _make_ep(SimpleNamespace(CAPABILITIES=BaseIterTuple())),
+            "mmm-hostile",
+            "CustomBaseError(",
         ),
         (
             "caps-tuple-sub-mid-iter-huge-int",
             _make_ep(SimpleNamespace(CAPABILITIES=MidIterHugeIntTuple())),
             "mmm-hostile",
-            "ValueError",
+            "",
         ),
         (
             "caps-evil-class-descriptor",
             _make_ep(SimpleNamespace(CAPABILITIES=EvilClassObj())),
             "mmm-hostile",
-            "RuntimeError",
+            "TypeError(",
+        ),
+        (
+            "caps-mock-tuple",
+            _make_ep(SimpleNamespace(CAPABILITIES=Mock(spec=tuple))),
+            "mmm-hostile",
+            "TypeError(",
         ),
         (
             "validation-bad-params-mapping",
             _make_ep(SimpleNamespace(CAPABILITIES=(_cap("bad_p", params=BadParamsMapping()),))),
             "mmm-hostile",
-            "RuntimeError",
+            "RuntimeError(",
         ),
         (
             "validation-bad-needs-tuple",
             _make_ep(SimpleNamespace(CAPABILITIES=(_cap("bad_n", needs=BadNeedsTuple()),))),
             "mmm-hostile",
-            "ImportError",
+            "ImportError(",
         ),
         (
             "validation-raising-cap-name",
@@ -526,7 +622,7 @@ def _hostile_entry_cases() -> list[tuple[str, object, str, str]]:
                 )
             ),
             "mmm-hostile",
-            "RuntimeError",
+            "RuntimeError(",
         ),
     ]
 
@@ -558,7 +654,11 @@ def test_discover_entry_isolation_principle(
     assert set(res.broken) == {expected_broken_key}, case_id
     reason = res.broken[expected_broken_key]
     assert type(reason) is str
-    assert reason.startswith(f"{expected_prefix}:")
+    assert len(reason) <= 256
+    if expected_prefix:
+        assert reason.startswith(expected_prefix), (case_id, reason)
+    else:
+        assert reason == "<unformattable error>" or reason.startswith("ValueError(")
     assert len(caplog.records) == 1
     assert caplog.records[0].levelno == logging.ERROR
 
@@ -611,18 +711,18 @@ def test_discover_propagates_base_exceptions(exc_factory) -> None:
             ]
         )
 
-    # 3. Raised while formatting an exception
-    class AbortStrError(Exception):
-        def __str__(self) -> str:
+    # 3. Raised while formatting an exception via repr()
+    class AbortReprError(Exception):
+        def __repr__(self) -> str:
             raise exc_factory()
 
-    def boom_str():
-        raise AbortStrError()
+    def boom_repr():
+        raise AbortReprError()
 
     with pytest.raises(expected_type):
         discover(
             points=[
-                _FakeEP("abort-ep", "abort_ep.capabilities", SimpleNamespace(name="abort-ep"), boom_str),
+                _FakeEP("abort-ep", "abort_ep.capabilities", SimpleNamespace(name="abort-ep"), boom_repr),
                 _ep("zgood", _cap("good_job")),
             ]
         )
@@ -661,7 +761,8 @@ def test_discover_rejects_spoofed_boolean_schema_without_poisoning_healthy_entry
         assert res.found == {"shared": healthy}
         assert res.sources == {"shared": ("good-pkg", "good-pkg")}
         assert set(res.broken) == {"bad-schema"}
-        assert res.broken["bad-schema"].startswith("AssertionError: rule 2:")
+        assert res.broken["bad-schema"].startswith("AssertionError(")
+        assert "rule 2:" in res.broken["bad-schema"]
 
 
 def test_discover_ownership_enforced_regardless_of_order() -> None:
@@ -854,7 +955,7 @@ def test_discover_invalid_utf8_metadata_isolated_from_healthy_dist(
         assert set(res.found) == {"good_task"}
         assert res.sources["good_task"] == ("good-family", "good-family")
         assert set(res.broken) == {"bad-family"}
-        assert res.broken["bad-family"].startswith("UnicodeDecodeError:")
+        assert res.broken["bad-family"].startswith("UnicodeDecodeError(")
         assert len(caplog.records) == 1
         assert caplog.records[0].levelno == logging.ERROR
     finally:

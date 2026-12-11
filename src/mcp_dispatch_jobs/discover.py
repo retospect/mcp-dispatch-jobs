@@ -1,6 +1,6 @@
 """Entry-point discovery for mcp-dispatch-jobs capability manifests."""
 
-from collections.abc import Mapping as _Mapping
+from collections.abc import Callable as _Callable, Mapping as _Mapping
 from dataclasses import dataclass as _dataclass
 import importlib.metadata as _metadata
 import logging as _logging
@@ -15,6 +15,8 @@ from mcp_dispatch_jobs.testing import check_capability as _check_capability
 _logger = _logging.getLogger(__name__)
 _NORM_RE = _re.compile(r"[-_.]+")
 _EMPTY_RESERVED: _Mapping[str, str] = _MappingProxyType({})
+_MAX_REASON_LEN = 256
+_FALLBACK_REASON = "<unformattable error>"
 
 _LOCK = _threading.Lock()
 _CACHE: dict[tuple[str, tuple[tuple[str, str], ...]], "Discovery"] = {}
@@ -25,6 +27,21 @@ class Discovery:
     found: _Mapping[str, _Capability]
     broken: _Mapping[str, str]
     sources: _Mapping[str, tuple[str, str]]
+
+
+@_dataclass(frozen=True)
+class _LoadedEntry:
+    ep_name: str
+    ep_value: str
+    dist_name: str
+    caps: tuple[tuple[str, _Capability], ...]
+
+
+@_dataclass(frozen=True)
+class _BrokenEntry:
+    ep_name: str
+    ep_value: str
+    reason: str
 
 
 def _normalize_dist(name: str) -> str:
@@ -39,17 +56,35 @@ def _to_plain_str(value: object, field: str) -> str:
     raise TypeError(f"entry point {field} must be str, got {type(value).__name__}")
 
 
-def _inspect_entry(
-    ep: object,
-) -> tuple[tuple[str, str, str], str, str, str | None, str | None, object]:
-    """Read entry-point metadata once inside per-entry guards.
+def _truncate(text: str, limit: int = _MAX_REASON_LEN) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
 
-    Returns ``(sort_key, ep_name, ep_value, dist_name, early_error, ep)``.
-    Any ``Exception`` raised while reading ``ep.name``, ``ep.value``,
-    ``ep.dist``, or ``ep.dist.name`` is captured as ``early_error`` and the
-    failing sort-key component falls back to a safe plain ``str`` (``ep_name``
-    where available, otherwise ``""``) so sorting never fails and sibling
-    entries are unaffected.
+
+def _format_exception(exc: BaseException) -> str:
+    """Format a caught error with truncated repr() inside its own guard."""
+    try:
+        raw = repr(exc)
+        text = raw if type(raw) is str else str.__str__(raw)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:
+        return _FALLBACK_REASON
+    return _truncate(text)
+
+
+def _sandbox_entry(
+    ep: object,
+    reserved: _Mapping[str, str],
+) -> tuple[tuple[str, str, str], _Callable[[], _LoadedEntry | _BrokenEntry]]:
+    """Treat one entry point as hostile input.
+
+    Reads entry-point metadata once inside a guard catching ``BaseException``
+    subclasses other than ``KeyboardInterrupt`` and ``SystemExit``, produces a
+    safe plain-``str`` sort key, and returns a zero-argument resolver yielding
+    either ``_LoadedEntry`` or ``_BrokenEntry``. Callers never touch ``ep``
+    outside this function.
     """
     ep_name = ""
     ep_value = ""
@@ -60,14 +95,18 @@ def _inspect_entry(
         raw_name = getattr(ep, "name", None)
         if raw_name is not None:
             ep_name = _to_plain_str(raw_name, "name")
-    except Exception as exc:
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:
         early_error = _format_exception(exc)
 
     try:
         raw_value = getattr(ep, "value", None)
         if raw_value is not None:
             ep_value = _to_plain_str(raw_value, "value")
-    except Exception as exc:
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:
         if early_error is None:
             early_error = _format_exception(exc)
 
@@ -78,28 +117,86 @@ def _inspect_entry(
                 raw_dist_name = getattr(dist, "name", None)
                 if raw_dist_name is not None:
                     dist_name = _to_plain_str(raw_dist_name, "dist.name")
-        except Exception as exc:
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:
             early_error = _format_exception(exc)
 
     sort_key = (ep_name, dist_name or "", ep_value)
-    return (sort_key, ep_name, ep_value, dist_name, early_error, ep)
 
+    if early_error is not None:
+        broken = _BrokenEntry(ep_name, ep_value, early_error)
+        return sort_key, (lambda b=broken: b)
 
-def _format_exception(exc: Exception) -> str:
-    """Format an exception as '<TypeName>: <detail>' without letting formatting raise."""
-    exc_type = type(exc)
-    try:
-        type_name = str.__str__(str(exc_type.__name__))
-    except Exception:
-        type_name = "Exception"
-    try:
-        detail = str.__str__(str(exc))
-    except Exception:
+    if not dist_name:
+        broken = _BrokenEntry(
+            ep_name,
+            ep_value,
+            _format_exception(ValueError("entry point has no distribution")),
+        )
+        return sort_key, (lambda b=broken: b)
+
+    if _normalize_dist(ep_name) != _normalize_dist(dist_name):
+        broken = _BrokenEntry(
+            ep_name,
+            ep_value,
+            _format_exception(
+                ValueError(
+                    f"entry-point name {ep_name!r} does not match distribution {dist_name!r}"
+                )
+            ),
+        )
+        return sort_key, (lambda b=broken: b)
+
+    if ":" in ep_value:
+        broken = _BrokenEntry(
+            ep_name,
+            ep_value,
+            _format_exception(
+                ValueError(f"entry point {ep_name!r} must name a module, got {ep_value!r}")
+            ),
+        )
+        return sort_key, (lambda b=broken: b)
+
+    def _resolve() -> _LoadedEntry | _BrokenEntry:
         try:
-            detail = str.__str__(repr(exc_type))
-        except Exception:
-            detail = "<unformattable>"
-    return f"{type_name}: {detail}"
+            mod = ep.load()  # type: ignore[attr-defined]
+            raw_caps = mod.CAPABILITIES
+            if not issubclass(type(raw_caps), tuple):
+                raise TypeError(
+                    f"CAPABILITIES must be a tuple, got {type(raw_caps).__name__}"
+                )
+            caps = tuple(raw_caps)
+
+            validated: list[tuple[str, _Capability]] = []
+            seen_in_tuple: set[str] = set()
+            for cap in caps:
+                _check_capability(cap)
+                cap_name = _to_plain_str(cap.name, "capability name")
+                if cap_name in seen_in_tuple:
+                    raise ValueError(
+                        f"duplicate declaration of {cap_name!r} in {ep_name!r}"
+                    )
+                seen_in_tuple.add(cap_name)
+                validated.append((cap_name, cap))
+
+            norm_dist = _normalize_dist(dist_name)
+            for cap_name, _ in validated:
+                if cap_name in reserved:
+                    owner = reserved[cap_name]
+                    if norm_dist != _normalize_dist(owner):
+                        return _BrokenEntry(
+                            ep_name,
+                            ep_value,
+                            f"name {cap_name} owned by {owner}",
+                        )
+            return _LoadedEntry(ep_name, ep_value, dist_name, tuple(validated))
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:
+            return _BrokenEntry(ep_name, ep_value, _format_exception(exc))
+
+    return sort_key, _resolve
 
 
 def _format_broken(entries: list[tuple[str, str, str]]) -> _Mapping[str, str]:
@@ -132,86 +229,24 @@ def _run_discover(
     else:
         raw_points = list(points)
 
-    inspected = [_inspect_entry(ep) for ep in raw_points]
-    inspected.sort(key=lambda item: item[0])
+    staged = [_sandbox_entry(ep, reserved) for ep in raw_points]
+    staged.sort(key=lambda item: item[0])
 
     broken_entries: list[tuple[str, str, str]] = []
-    # Valid entries surviving pass 1: (ep_name, ep_value, dist_name, ((cap_name, cap), ...))
-    loaded_entries: list[tuple[str, str, str, tuple[tuple[str, _Capability], ...]]] = []
+    loaded_entries: list[_LoadedEntry] = []
 
-    for _, ep_name, ep_value, dist_name, early_error, ep in inspected:
-        if early_error is not None:
-            _logger.error("Skipping broken capability entry %r: %s", ep_name, early_error)
-            broken_entries.append((ep_name, ep_value, early_error))
-            continue
-
-        if not dist_name:
-            reason = "ValueError: entry point has no distribution"
-            _logger.error("Skipping broken capability entry %r: %s", ep_name, reason)
-            broken_entries.append((ep_name, ep_value, reason))
-            continue
-
-        if _normalize_dist(ep_name) != _normalize_dist(dist_name):
-            reason = (
-                f"ValueError: entry-point name {ep_name!r} does not match "
-                f"distribution {dist_name!r}"
-            )
-            _logger.error("Skipping broken capability entry %r: %s", ep_name, reason)
-            broken_entries.append((ep_name, ep_value, reason))
-            continue
-
-        if ":" in ep_value:
-            reason = f"ValueError: entry point {ep_name!r} must name a module, got {ep_value!r}"
-            _logger.error("Skipping broken capability entry %r: %s", ep_name, reason)
-            broken_entries.append((ep_name, ep_value, reason))
-            continue
-
-        ownership_reason: str | None = None
-        try:
-            mod = ep.load()
-            raw_caps = mod.CAPABILITIES
-            if not isinstance(raw_caps, tuple):
-                raise TypeError(
-                    f"CAPABILITIES must be a tuple, got {type(raw_caps).__name__}"
-                )
-            caps = tuple(raw_caps)
-
-            validated: list[tuple[str, _Capability]] = []
-            seen_in_tuple: set[str] = set()
-            for cap in caps:
-                _check_capability(cap)
-                cap_name = str.__str__(cap.name)
-                if cap_name in seen_in_tuple:
-                    raise ValueError(
-                        f"duplicate declaration of {cap_name!r} in {ep_name!r}"
-                    )
-                seen_in_tuple.add(cap_name)
-                validated.append((cap_name, cap))
-
-            norm_dist = _normalize_dist(dist_name)
-            for cap_name, _ in validated:
-                if cap_name in reserved:
-                    owner = reserved[cap_name]
-                    if norm_dist != _normalize_dist(owner):
-                        ownership_reason = f"name {cap_name} owned by {owner}"
-                        break
-        except Exception as exc:
-            reason = _format_exception(exc)
-            _logger.error("Skipping broken capability entry %r: %s", ep_name, reason)
-            broken_entries.append((ep_name, ep_value, reason))
-            continue
-
-        if ownership_reason is not None:
-            _logger.error("Skipping broken capability entry %r: %s", ep_name, ownership_reason)
-            broken_entries.append((ep_name, ep_value, ownership_reason))
-            continue
-
-        loaded_entries.append((ep_name, ep_value, dist_name, tuple(validated)))
+    for _, resolve in staged:
+        outcome = resolve()
+        if isinstance(outcome, _BrokenEntry):
+            _logger.error("Skipping broken capability entry %r: %s", outcome.ep_name, outcome.reason)
+            broken_entries.append((outcome.ep_name, outcome.ep_value, outcome.reason))
+        else:
+            loaded_entries.append(outcome)
 
     # Pass 2: detect clashes across all surviving entries
     by_name: dict[str, list[int]] = {}
-    for idx, (_, _, _, caps) in enumerate(loaded_entries):
-        for cap_name, _ in caps:
+    for idx, entry in enumerate(loaded_entries):
+        for cap_name, _ in entry.caps:
             by_name.setdefault(cap_name, []).append(idx)
 
     clash_reasons: dict[int, str] = {}
@@ -221,7 +256,7 @@ def _run_discover(
                 owner = reserved[cap_name]
                 reason = f"ambiguous duplicate declaration of {cap_name!r} from owner {owner}"
             else:
-                dists = ", ".join(loaded_entries[i][2] for i in idxs)
+                dists = ", ".join(loaded_entries[i].dist_name for i in idxs)
                 reason = f"clashing declarations for {cap_name!r} ({dists})"
             for i in idxs:
                 if i not in clash_reasons:
@@ -230,15 +265,15 @@ def _run_discover(
     found: dict[str, _Capability] = {}
     sources: dict[str, tuple[str, str]] = {}
 
-    for idx, (ep_name, ep_value, dist_name, caps) in enumerate(loaded_entries):
+    for idx, entry in enumerate(loaded_entries):
         if idx in clash_reasons:
             reason = clash_reasons[idx]
-            _logger.error("Skipping clashing capability entry %r: %s", ep_name, reason)
-            broken_entries.append((ep_name, ep_value, reason))
+            _logger.error("Skipping clashing capability entry %r: %s", entry.ep_name, reason)
+            broken_entries.append((entry.ep_name, entry.ep_value, reason))
             continue
-        for cap_name, cap in caps:
+        for cap_name, cap in entry.caps:
             found[cap_name] = cap
-            sources[cap_name] = (ep_name, dist_name)
+            sources[cap_name] = (entry.ep_name, entry.dist_name)
 
     return Discovery(
         found=_MappingProxyType(found),
@@ -255,14 +290,16 @@ def discover(
 ) -> Discovery:
     """Discover and validate capability manifests registered under ``group``.
 
-    Everything that touches an entry point — reading its name, value, and
+    Each entry point is treated as hostile input: reading its name, value, and
     distribution metadata for sorting, loading its manifest, copying and
-    validating ``CAPABILITIES``, and formatting failures — runs inside an
-    ``except Exception`` guard so no single broken entry point can abort
-    discovery or drop another entry. Failed entries are logged at ``ERROR``
-    and recorded in ``Discovery.broken``. ``BaseException`` subclasses that
-    are not ``Exception`` (such as ``KeyboardInterrupt`` and ``SystemExit``)
-    are not caught and propagate to the caller.
+    validating ``CAPABILITIES``, and formatting failure reasons all run inside
+    a per-entry guard that catches ``BaseException`` subclasses (including
+    ``Exception``) other than ``KeyboardInterrupt`` and ``SystemExit``. No
+    single broken entry point can abort discovery or drop another entry.
+    Failed entries are logged at ``ERROR`` and recorded in ``Discovery.broken``
+    using truncated ``repr()`` with a constant fallback string.
+    ``KeyboardInterrupt`` and ``SystemExit`` are not caught and propagate to
+    the caller.
     """
     if points is not None:
         return _run_discover(group, points, reserved)
