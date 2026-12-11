@@ -108,7 +108,7 @@ def check_capability(cap: _Capability) -> None:
         for prop_name, prop_schema in raw_props.items():
             if not isinstance(prop_name, str):
                 raise AssertionError(f"rule 2: params['properties'] key must be str, got {prop_name!r}")
-            if not isinstance(prop_schema, (_Mapping, bool)):
+            if type(prop_schema) is not bool and not isinstance(prop_schema, _Mapping):
                 raise AssertionError(
                     f"rule 2: params['properties'][{prop_name!r}] must be a mapping or bool, "
                     f"got {type(prop_schema).__name__}"
@@ -144,7 +144,7 @@ def check_capability(cap: _Capability) -> None:
             raise AssertionError(
                 f"rule 3: need {need!r} must be an instance of one of the seven built-in Need types"
             )
-        if not isinstance(need.optional, bool):
+        if type(need.optional) is not bool:
             raise AssertionError(f"rule 3: need.optional must be bool, got {need.optional!r}")
 
         if type(need) is _Cpu:
@@ -167,7 +167,7 @@ def check_capability(cap: _Capability) -> None:
                 raise AssertionError(
                     f"rule 3: Tool.version must be None or a non-empty str, got {need.version!r}"
                 )
-            if not isinstance(need.login, bool):
+            if type(need.login) is not bool:
                 raise AssertionError(f"rule 3: Tool.login must be bool, got {need.login!r}")
         elif type(need) is _Secret:
             if not isinstance(need.name, str) or not need.name.strip():
@@ -177,7 +177,7 @@ def check_capability(cap: _Capability) -> None:
                 raise AssertionError(
                     f"rule 3: Endpoint.name must be a non-empty str, got {need.name!r}"
                 )
-            if not isinstance(need.local, bool):
+            if type(need.local) is not bool:
                 raise AssertionError(f"rule 3: Endpoint.local must be bool, got {need.local!r}")
         elif type(need) is _Kinds:
             kinds_count += 1
@@ -216,7 +216,7 @@ def check_capability(cap: _Capability) -> None:
             raise AssertionError(
                 f"rule 5: Every.per must be 'fleet' or 'worker', got {cap.every.per!r}"
             )
-        if not isinstance(cap.every.catch_up, bool):
+        if type(cap.every.catch_up) is not bool:
             raise AssertionError(f"rule 5: Every.catch_up must be bool, got {cap.every.catch_up!r}")
     if cap.resident is not None:
         if not isinstance(cap.resident, _Resident):
@@ -231,7 +231,7 @@ def check_capability(cap: _Capability) -> None:
             raise AssertionError(
                 f"rule 5: Resident.health must be Health, got {type(cap.resident.health).__name__}"
             )
-        if not isinstance(cap.resident.managed, bool):
+        if type(cap.resident.managed) is not bool:
             raise AssertionError(
                 f"rule 5: Resident.managed must be bool, got {cap.resident.managed!r}"
             )

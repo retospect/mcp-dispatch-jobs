@@ -1,8 +1,10 @@
 """Tests for mcp_dispatch_jobs.testing (check_capability and check_manifest)."""
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import sys
+from unittest.mock import Mock
 import pytest
 
 from mcp_dispatch_jobs.declare import (
@@ -90,6 +92,30 @@ def test_check_capability_accepts_boolean_property_schemas() -> None:
             },
         )
     )
+
+
+def test_check_capability_rejects_spoofed_boolean_property_schemas() -> None:
+    class FakeBool(int):
+        @property
+        def __class__(self):  # type: ignore[override]
+            return bool
+
+    fake_true = FakeBool(1)
+    assert isinstance(fake_true, bool)
+    assert type(fake_true) is not bool
+    assert json.dumps(fake_true) == "1"
+
+    mock_bool = Mock(spec=bool)
+    assert isinstance(mock_bool, bool)
+    assert type(mock_bool) is not bool
+
+    for bad_schema in (fake_true, mock_bool, 1, None):
+        with pytest.raises(AssertionError, match="rule 2"):
+            check_capability(
+                _valid_cap(
+                    params={"type": "object", "properties": {"payload": bad_schema}},
+                )
+            )
 
 
 @pytest.mark.parametrize(

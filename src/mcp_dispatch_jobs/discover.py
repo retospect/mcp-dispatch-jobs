@@ -31,12 +31,58 @@ def _normalize_dist(name: str) -> str:
     return _NORM_RE.sub("-", name).lower()
 
 
-def _sort_key(ep: object) -> tuple[str, str, str]:
-    name = getattr(ep, "name", "") or ""
-    dist = getattr(ep, "dist", None)
-    dist_name = getattr(dist, "name", "") or "" if dist is not None else ""
-    value = getattr(ep, "value", "") or ""
-    return (name, dist_name, value)
+def _to_plain_str(value: object, field: str) -> str:
+    if type(value) is str:
+        return value
+    if issubclass(type(value), str):
+        return str.__str__(value)
+    raise TypeError(f"entry point {field} must be str, got {type(value).__name__}")
+
+
+def _inspect_entry(
+    ep: object,
+) -> tuple[tuple[str, str, str], str, str, str | None, str | None, object]:
+    """Read entry-point metadata once inside per-entry guards.
+
+    Returns ``(sort_key, ep_name, ep_value, dist_name, early_error, ep)``.
+    Any ``Exception`` raised while reading ``ep.name``, ``ep.value``,
+    ``ep.dist``, or ``ep.dist.name`` is captured as ``early_error`` and the
+    failing sort-key component falls back to a safe plain ``str`` (``ep_name``
+    where available, otherwise ``""``) so sorting never fails and sibling
+    entries are unaffected.
+    """
+    ep_name = ""
+    ep_value = ""
+    dist_name: str | None = None
+    early_error: str | None = None
+
+    try:
+        raw_name = getattr(ep, "name", None)
+        if raw_name is not None:
+            ep_name = _to_plain_str(raw_name, "name")
+    except Exception as exc:
+        early_error = _format_exception(exc)
+
+    try:
+        raw_value = getattr(ep, "value", None)
+        if raw_value is not None:
+            ep_value = _to_plain_str(raw_value, "value")
+    except Exception as exc:
+        if early_error is None:
+            early_error = _format_exception(exc)
+
+    if early_error is None:
+        try:
+            dist = getattr(ep, "dist", None)
+            if dist is not None:
+                raw_dist_name = getattr(dist, "name", None)
+                if raw_dist_name is not None:
+                    dist_name = _to_plain_str(raw_dist_name, "dist.name")
+        except Exception as exc:
+            early_error = _format_exception(exc)
+
+    sort_key = (ep_name, dist_name or "", ep_value)
+    return (sort_key, ep_name, ep_value, dist_name, early_error, ep)
 
 
 def _format_exception(exc: Exception) -> str:
@@ -86,17 +132,18 @@ def _run_discover(
     else:
         raw_points = list(points)
 
-    ordered = sorted(raw_points, key=_sort_key)
+    inspected = [_inspect_entry(ep) for ep in raw_points]
+    inspected.sort(key=lambda item: item[0])
 
     broken_entries: list[tuple[str, str, str]] = []
     # Valid entries surviving pass 1: (ep_name, ep_value, dist_name, ((cap_name, cap), ...))
     loaded_entries: list[tuple[str, str, str, tuple[tuple[str, _Capability], ...]]] = []
 
-    for ep in ordered:
-        ep_name: str = getattr(ep, "name", "") or ""
-        ep_value: str = getattr(ep, "value", "") or ""
-        dist = getattr(ep, "dist", None)
-        dist_name: str | None = getattr(dist, "name", None) if dist is not None else None
+    for _, ep_name, ep_value, dist_name, early_error, ep in inspected:
+        if early_error is not None:
+            _logger.error("Skipping broken capability entry %r: %s", ep_name, early_error)
+            broken_entries.append((ep_name, ep_value, early_error))
+            continue
 
         if not dist_name:
             reason = "ValueError: entry point has no distribution"
@@ -208,7 +255,9 @@ def discover(
 ) -> Discovery:
     """Discover and validate capability manifests registered under ``group``.
 
-    Each entry point is loaded, copied, validated, and formatted inside an
+    Everything that touches an entry point — reading its name, value, and
+    distribution metadata for sorting, loading its manifest, copying and
+    validating ``CAPABILITIES``, and formatting failures — runs inside an
     ``except Exception`` guard so no single broken entry point can abort
     discovery or drop another entry. Failed entries are logged at ``ERROR``
     and recorded in ``Discovery.broken``. ``BaseException`` subclasses that

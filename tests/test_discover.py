@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 import pytest
 
 from mcp_dispatch_jobs import GROUP
@@ -239,8 +240,13 @@ def test_discover_unformattable_exception_int_str_limit(
         _FakeEP("huge-int", "huge_int.capabilities", SimpleNamespace(name="huge-int"), boom),
         _ep("zgood", _cap("good_job")),
     ]
-    with caplog.at_level(logging.ERROR, logger="mcp_dispatch_jobs.discover"):
-        res = discover(points=pts)
+    prev_limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    try:
+        with caplog.at_level(logging.ERROR, logger="mcp_dispatch_jobs.discover"):
+            res = discover(points=pts)
+    finally:
+        sys.set_int_max_str_digits(prev_limit)
 
     assert set(res.found) == {"good_job"}
     assert res.sources["good_job"] == ("zgood", "zgood")
@@ -286,7 +292,28 @@ def test_discover_unformattable_exception_bad_str(
     assert all(r.levelno == logging.ERROR for r in caplog.records)
 
 
-def _hostile_entry_cases() -> list[tuple[str, _FakeEP, str]]:
+def test_discover_reads_dist_name_once_per_entry() -> None:
+    class CountingDist:
+        def __init__(self, name: str) -> None:
+            self._name = name
+            self.reads = 0
+
+        @property
+        def name(self) -> str:
+            self.reads += 1
+            return self._name
+
+    dist = CountingDist("once-dist")
+    cap = _cap("once_dist_job")
+    ep = _FakeEP("once-dist", "once_dist.capabilities", dist, _mod(cap))
+    res = discover(points=[ep])
+    assert res.broken == {}
+    assert res.found == {"once_dist_job": cap}
+    assert res.sources == {"once_dist_job": ("once-dist", "once-dist")}
+    assert dist.reads == 1
+
+
+def _hostile_entry_cases() -> list[tuple[str, object, str, str]]:
     class BadIterTuple(tuple):
         def __iter__(self):
             raise ImportError("iter failed")
@@ -333,6 +360,48 @@ def _hostile_entry_cases() -> list[tuple[str, _FakeEP, str]]:
                 raise RuntimeError("name property failed")
             return super().__getattribute__(attr)
 
+    class RaisingDistName:
+        @property
+        def name(self) -> str:
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    class RaisingDistPropEP:
+        name = "mmm-hostile"
+        value = "mmm_hostile.capabilities"
+
+        @property
+        def dist(self):
+            raise RuntimeError("dist property failed")
+
+    class RaisingNamePropEP:
+        value = "mmm_hostile.capabilities"
+        dist = SimpleNamespace(name="mmm-hostile")
+
+        @property
+        def name(self):
+            raise RuntimeError("ep.name failed")
+
+    class RaisingValuePropEP:
+        name = "mmm-hostile"
+        dist = SimpleNamespace(name="mmm-hostile")
+
+        @property
+        def value(self):
+            raise RuntimeError("ep.value failed")
+
+    class EvilSortStr(str):
+        def __lt__(self, other: object) -> bool:
+            raise RuntimeError("sort lt failed")
+
+        def __str__(self) -> str:
+            raise RuntimeError("str failed")
+
+        def __repr__(self) -> str:
+            raise RuntimeError("repr failed")
+
+        def __hash__(self) -> int:
+            raise RuntimeError("hash failed")
+
     getattr_mod = ModuleType("hostile_getattr.capabilities")
 
     def _mod_getattr(name: str):
@@ -349,26 +418,97 @@ def _hostile_entry_cases() -> list[tuple[str, _FakeEP, str]]:
         )
 
     return [
-        ("load-import-error", _make_ep(lambda: (_ for _ in ()).throw(ImportError("no mod"))), "ImportError"),
-        ("load-huge-int-value-error", _make_ep(lambda: (_ for _ in ()).throw(ValueError(10**5000))), "ValueError"),
-        ("load-bad-str-error", _make_ep(lambda: (_ for _ in ()).throw(BadStrError("x"))), "BadStrError"),
-        ("load-evil-format-str", _make_ep(lambda: (_ for _ in ()).throw(EvilFormatError("x"))), "EvilFormatError"),
-        ("getattr-import-error", _make_ep(getattr_mod), "ImportError"),
-        ("caps-tuple-sub-iter", _make_ep(SimpleNamespace(CAPABILITIES=BadIterTuple())), "ImportError"),
+        (
+            "meta-dist-name-unicode-error",
+            _FakeEP("mmm-hostile", "mmm_hostile.capabilities", RaisingDistName(), _mod()),
+            "mmm-hostile",
+            "UnicodeDecodeError",
+        ),
+        ("meta-dist-prop-error", RaisingDistPropEP(), "mmm-hostile", "RuntimeError"),
+        ("meta-ep-name-error", RaisingNamePropEP(), "", "RuntimeError"),
+        ("meta-ep-value-error", RaisingValuePropEP(), "mmm-hostile", "RuntimeError"),
+        (
+            "meta-non-str-dist-name",
+            _FakeEP("mmm-hostile", "mmm_hostile.capabilities", SimpleNamespace(name=123), _mod()),
+            "mmm-hostile",
+            "TypeError",
+        ),
+        (
+            "meta-non-str-ep-name",
+            _FakeEP(123, "mmm_hostile.capabilities", SimpleNamespace(name="mmm-hostile"), _mod()),  # type: ignore[arg-type]
+            "",
+            "TypeError",
+        ),
+        (
+            "meta-evil-class-ep-name",
+            _FakeEP(EvilClassObj(), "mmm_hostile.capabilities", SimpleNamespace(name="mmm-hostile"), _mod()),  # type: ignore[arg-type]
+            "",
+            "TypeError",
+        ),
+        (
+            "meta-evil-str-subclass-dist-name",
+            _FakeEP(
+                "mmm-hostile",
+                "mmm_hostile.capabilities",
+                SimpleNamespace(name=EvilSortStr("other-dist")),
+                _mod(),
+            ),
+            "mmm-hostile",
+            "ValueError",
+        ),
+        (
+            "load-import-error",
+            _make_ep(lambda: (_ for _ in ()).throw(ImportError("no mod"))),
+            "mmm-hostile",
+            "ImportError",
+        ),
+        (
+            "load-huge-int-value-error",
+            _make_ep(lambda: (_ for _ in ()).throw(ValueError(10**5000))),
+            "mmm-hostile",
+            "ValueError",
+        ),
+        (
+            "load-bad-str-error",
+            _make_ep(lambda: (_ for _ in ()).throw(BadStrError("x"))),
+            "mmm-hostile",
+            "BadStrError",
+        ),
+        (
+            "load-evil-format-str",
+            _make_ep(lambda: (_ for _ in ()).throw(EvilFormatError("x"))),
+            "mmm-hostile",
+            "EvilFormatError",
+        ),
+        ("getattr-import-error", _make_ep(getattr_mod), "mmm-hostile", "ImportError"),
+        (
+            "caps-tuple-sub-iter",
+            _make_ep(SimpleNamespace(CAPABILITIES=BadIterTuple())),
+            "mmm-hostile",
+            "ImportError",
+        ),
         (
             "caps-tuple-sub-mid-iter-huge-int",
             _make_ep(SimpleNamespace(CAPABILITIES=MidIterHugeIntTuple())),
+            "mmm-hostile",
             "ValueError",
         ),
-        ("caps-evil-class-descriptor", _make_ep(SimpleNamespace(CAPABILITIES=EvilClassObj())), "RuntimeError"),
+        (
+            "caps-evil-class-descriptor",
+            _make_ep(SimpleNamespace(CAPABILITIES=EvilClassObj())),
+            "mmm-hostile",
+            "RuntimeError",
+        ),
         (
             "validation-bad-params-mapping",
             _make_ep(SimpleNamespace(CAPABILITIES=(_cap("bad_p", params=BadParamsMapping()),))),
+            "mmm-hostile",
             "RuntimeError",
         ),
         (
             "validation-bad-needs-tuple",
             _make_ep(SimpleNamespace(CAPABILITIES=(_cap("bad_n", needs=BadNeedsTuple()),))),
+            "mmm-hostile",
             "ImportError",
         ),
         (
@@ -385,19 +525,21 @@ def _hostile_entry_cases() -> list[tuple[str, _FakeEP, str]]:
                     )
                 )
             ),
+            "mmm-hostile",
             "RuntimeError",
         ),
     ]
 
 
 @pytest.mark.parametrize(
-    ("case_id", "hostile_ep", "expected_prefix"),
+    ("case_id", "hostile_ep", "expected_broken_key", "expected_prefix"),
     _hostile_entry_cases(),
     ids=[c[0] for c in _hostile_entry_cases()],
 )
 def test_discover_entry_isolation_principle(
     case_id: str,
-    hostile_ep: _FakeEP,
+    hostile_ep: object,
+    expected_broken_key: str,
     expected_prefix: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -413,8 +555,8 @@ def test_discover_entry_isolation_principle(
     assert set(res.found) == {"aaa_job", "zzz_job"}, case_id
     assert res.sources["aaa_job"] == ("aaa-good", "aaa-good")
     assert res.sources["zzz_job"] == ("zzz-good", "zzz-good")
-    assert set(res.broken) == {"mmm-hostile"}, case_id
-    reason = res.broken["mmm-hostile"]
+    assert set(res.broken) == {expected_broken_key}, case_id
+    reason = res.broken[expected_broken_key]
     assert type(reason) is str
     assert reason.startswith(f"{expected_prefix}:")
     assert len(caplog.records) == 1
@@ -424,6 +566,20 @@ def test_discover_entry_isolation_principle(
 @pytest.mark.parametrize("exc_factory", [lambda: KeyboardInterrupt(), lambda: SystemExit(2)])
 def test_discover_propagates_base_exceptions(exc_factory) -> None:
     expected_type = type(exc_factory())
+
+    # 0. Raised while reading distribution metadata / sort key
+    class AbortDist:
+        @property
+        def name(self) -> str:
+            raise exc_factory()
+
+    with pytest.raises(expected_type):
+        discover(
+            points=[
+                _FakeEP("abort-ep", "abort_ep.capabilities", AbortDist(), _mod()),
+                _ep("zgood", _cap("good_job")),
+            ]
+        )
 
     # 1. Raised at load time
     def boom_load():
@@ -487,6 +643,25 @@ def test_discover_accepts_boolean_property_schema() -> None:
     assert res.broken == {}
     assert res.found == {"passthrough": cap}
     assert res.sources == {"passthrough": ("schema-pkg", "schema-pkg")}
+
+
+def test_discover_rejects_spoofed_boolean_schema_without_poisoning_healthy_entry() -> None:
+    class FakeBool(int):
+        @property
+        def __class__(self):  # type: ignore[override]
+            return bool
+
+    healthy = _cap("shared")
+    for bad_schema in (FakeBool(1), Mock(spec=bool)):
+        spoofed = _cap(
+            "shared",
+            params={"type": "object", "properties": {"payload": bad_schema}},
+        )
+        res = discover(points=[_ep("bad-schema", spoofed), _ep("good-pkg", healthy)])
+        assert res.found == {"shared": healthy}
+        assert res.sources == {"shared": ("good-pkg", "good-pkg")}
+        assert set(res.broken) == {"bad-schema"}
+        assert res.broken["bad-schema"].startswith("AssertionError: rule 2:")
 
 
 def test_discover_ownership_enforced_regardless_of_order() -> None:
@@ -624,4 +799,66 @@ def test_discover_real_installed_metadata_end_to_end(
         clear()
         for mod in list(sys.modules):
             if mod == "demo_family" or mod.startswith("demo_family."):
+                sys.modules.pop(mod, None)
+
+
+def test_discover_invalid_utf8_metadata_isolated_from_healthy_dist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Codex reproduction: invalid UTF-8 byte in one dist's METADATA must not abort discover()."""
+    clear()
+    good_dir = tmp_path / "good_family"
+    good_dir.mkdir()
+    (good_dir / "__init__.py").write_text("", encoding="utf-8")
+    (good_dir / "capabilities.py").write_text(
+        "from mcp_dispatch_jobs.declare import Capability, Kinds\n"
+        "CAPABILITIES = (\n"
+        "    Capability(\n"
+        "        name='good_task',\n"
+        "        summary='Run good task',\n"
+        "        handler='good_family.worker:run',\n"
+        "        params={'type': 'object'},\n"
+        "        needs=(Kinds(),),\n"
+        "    ),\n"
+        ")\n",
+        encoding="utf-8",
+    )
+
+    good_dist = tmp_path / "good_family-0.1.0.dist-info"
+    good_dist.mkdir()
+    (good_dist / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: good-family\nVersion: 0.1.0\n",
+        encoding="utf-8",
+    )
+    (good_dist / "entry_points.txt").write_text(
+        f"[{GROUP}]\ngood-family = good_family.capabilities\n",
+        encoding="utf-8",
+    )
+
+    bad_dist = tmp_path / "bad_family-0.1.0.dist-info"
+    bad_dist.mkdir()
+    (bad_dist / "METADATA").write_bytes(
+        b"Metadata-Version: 2.1\nName: bad-family\xff\nVersion: 0.1.0\n"
+    )
+    (bad_dist / "entry_points.txt").write_text(
+        f"[{GROUP}]\nbad-family = bad_family.capabilities\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        with caplog.at_level(logging.ERROR, logger="mcp_dispatch_jobs.discover"):
+            res = discover()
+        assert set(res.found) == {"good_task"}
+        assert res.sources["good_task"] == ("good-family", "good-family")
+        assert set(res.broken) == {"bad-family"}
+        assert res.broken["bad-family"].startswith("UnicodeDecodeError:")
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.ERROR
+    finally:
+        clear()
+        for mod in list(sys.modules):
+            if mod in ("good_family", "bad_family") or mod.startswith(("good_family.", "bad_family.")):
                 sys.modules.pop(mod, None)
