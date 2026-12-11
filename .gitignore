@@ -6,3 +6,8 @@ __pycache__/
 dist/
 build/
 scratch/
+.mypy_cache/
+.ruff_cache/
+.cache/
+.env
+.env.*
